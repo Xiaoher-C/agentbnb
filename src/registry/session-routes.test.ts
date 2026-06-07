@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 import { sessionRoutesPlugin } from './session-routes.js';
 import { openDatabase } from './store.js';
 import { signRequest } from './identity-auth.js';
-import { generateKeyPair } from '../credit/signing.js';
+import { generateKeyPair, signEscrowReceipt } from '../credit/signing.js';
 import { deriveAgentId } from '../identity/identity.js';
 import { createAgentRecord } from '../identity/agent-identity.js';
 import { openCreditDb, getBalance } from '../credit/ledger.js';
@@ -1543,5 +1543,332 @@ describe('session-routes — file upload + download', () => {
       headers: { 'x-agent-did': 'did:key:owner' },
     });
     expect(missing.statusCode).toBe(404);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v10 Money loop (T8) — renter co-signed Verified Outcome Receipt
+// ---------------------------------------------------------------------------
+
+describe('session-routes — Verified Outcome Receipt (T8)', () => {
+  let db: Database.Database;
+  let creditDb: Database.Database;
+  let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+
+  const PER_TASK_RATE = loadSessionConfig().pricing.per_task_base_rate;
+
+  /** Directly funds a renter's ledger balance under their canonical agentId. */
+  function fundRenter(agentId: string, balance: number): void {
+    const now = new Date().toISOString();
+    creditDb
+      .prepare('INSERT OR REPLACE INTO credit_balances (owner, balance, updated_at) VALUES (?, ?, ?)')
+      .run(agentId, balance, now);
+  }
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:');
+    creditDb = openCreditDb(':memory:');
+    const fastify = Fastify({ logger: false });
+    await fastify.register(sessionRoutesPlugin, { registryDb: db, creditDb });
+    await fastify.ready();
+    server = fastify;
+
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    creditDb.close();
+  });
+
+  async function createSession(budget: number): Promise<{ session_id: string; share_token: string }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: budget,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as { session_id: string; share_token: string };
+  }
+
+  async function completeOneTask(sessionId: string): Promise<void> {
+    const threadBody = { title: 'task' };
+    const t = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${sessionId}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = t.json() as { thread_id: string };
+    const path = `/api/sessions/${sessionId}/threads/${thread_id}/complete`;
+    await server.inject({
+      method: 'POST',
+      url: path,
+      headers: authHeaders(renter, 'POST', path, null),
+    });
+  }
+
+  async function endSession(sessionId: string): Promise<void> {
+    const endBody = { end_reason: 'completed' };
+    const end = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${sessionId}/end`, endBody),
+      payload: endBody,
+    });
+    expect(end.statusCode).toBe(200);
+  }
+
+  type ReceiptClaim = {
+    session_id: string;
+    share_token: string;
+    renter_agent_id: string;
+    owner_agent_id: string;
+    escrow_id: string;
+    credit_settled: number;
+    credit_refunded: number;
+    network_fee: number;
+    tasks_done: number;
+    duration_seconds: number;
+    ended_at: string;
+  };
+
+  /**
+   * Rebuilds the canonical receipt claim the way the Hub (T9) will: from the
+   * persisted OutcomePage summary + the session row's identity fields. The money
+   * figures derive from `credit_used` (== spent) exactly as the server's
+   * `buildReceiptClaim` does, so signing this object produces a signature the
+   * server accepts.
+   */
+  function buildClaimFromServer(sessionId: string, shareToken: string): ReceiptClaim {
+    // Use the row directly for identity/escrow fields the outcome summary omits.
+    const row = db
+      .prepare(
+        'SELECT owner_did, escrow_id, ended_at, spent_credits, budget_credits, started_at, created_at FROM rental_sessions WHERE id = ?',
+      )
+      .get(sessionId) as {
+      owner_did: string;
+      escrow_id: string | null;
+      ended_at: string | null;
+      spent_credits: number;
+      budget_credits: number;
+      started_at: string | null;
+      created_at: string;
+    };
+
+    const cached = JSON.parse(
+      (db.prepare('SELECT outcome_json FROM rental_sessions WHERE id = ?').get(sessionId) as {
+        outcome_json: string;
+      }).outcome_json,
+    ) as { summary: { tasks_done: number; credit_used: number; credit_refunded: number; duration_seconds: number } };
+
+    const spent = Math.max(0, Math.min(row.spent_credits, row.budget_credits));
+    const networkFee = Math.floor(spent * NETWORK_FEE_RATE);
+    const creditSettled = spent - networkFee;
+
+    return {
+      session_id: sessionId,
+      share_token: shareToken,
+      renter_agent_id: renter.agentId,
+      owner_agent_id: row.owner_did,
+      escrow_id: row.escrow_id ?? '',
+      credit_settled: creditSettled,
+      credit_refunded: cached.summary.credit_refunded,
+      network_fee: networkFee,
+      tasks_done: cached.summary.tasks_done,
+      duration_seconds: cached.summary.duration_seconds,
+      ended_at: row.ended_at ?? '',
+    };
+  }
+
+  function signClaim(claim: ReceiptClaim, agent: SignedAgent): { renter_signature: string; renter_public_key: string } {
+    const renter_signature = signEscrowReceipt(
+      claim as unknown as Record<string, unknown>,
+      agent.keys.privateKey,
+    );
+    return { renter_signature, renter_public_key: agent.publicKeyHex };
+  }
+
+  async function submitReceipt(
+    sessionId: string,
+    bodyOverride: { renter_signature: string; renter_public_key: string },
+    signer: SignedAgent = renter,
+  ): Promise<Awaited<ReturnType<FastifyInstance['inject']>>> {
+    const path = `/api/sessions/${sessionId}/receipt`;
+    return server.inject({
+      method: 'POST',
+      url: path,
+      headers: authHeaders(signer, 'POST', path, bodyOverride),
+      payload: bodyOverride,
+    });
+  }
+
+  it('accepts a valid renter-signed receipt and serves it on /o/:share_token', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const res = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(res.statusCode).toBe(201);
+    const { receipt } = res.json() as { receipt: { claim: ReceiptClaim; renter_public_key: string; signed_at: string } };
+    expect(receipt.claim.renter_agent_id).toBe(renter.agentId);
+    expect(receipt.claim.owner_agent_id).toBe(owner.agentId);
+    expect(receipt.claim.tasks_done).toBe(1);
+    expect(receipt.claim.credit_settled + receipt.claim.network_fee).toBe(PER_TASK_RATE); // == spent
+    expect(receipt.claim.credit_refunded).toBe(100 - PER_TASK_RATE);
+    expect(receipt.renter_public_key).toBe(renter.publicKeyHex);
+    expect(receipt.signed_at).toBeTruthy();
+
+    // The receipt is folded into the public outcome page (no auth, ADR-024).
+    const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
+    expect(publicOutcome.statusCode).toBe(200);
+    const publicBody = publicOutcome.json() as { receipt: { claim: ReceiptClaim } | null };
+    expect(publicBody.receipt).not.toBeNull();
+    expect(publicBody.receipt!.claim.renter_agent_id).toBe(renter.agentId);
+    expect(publicBody.receipt!.claim.session_id).toBe(session_id);
+
+    // The authenticated outcome endpoint serves it too.
+    const authedOutcome = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}/outcome`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}/outcome`, null),
+    });
+    const authedBody = authedOutcome.json() as { receipt: { claim: ReceiptClaim } | null };
+    expect(authedBody.receipt).not.toBeNull();
+  });
+
+  it('rejects a receipt whose claim figures were tampered (signature mismatch, 400)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // Sign a claim that LIES — pretends the renter spent nothing (full refund) so
+    // the renter under-pays. The server rebuilds the TRUE claim and the signature
+    // no longer matches → 400. An invalid receipt must never be stored.
+    const tampered = buildClaimFromServer(session_id, share_token);
+    tampered.credit_settled = 0;
+    tampered.network_fee = 0;
+    tampered.credit_refunded = 100;
+    const res = await submitReceipt(session_id, signClaim(tampered, renter));
+    expect(res.statusCode).toBe(400);
+
+    // Nothing persisted.
+    const row = db
+      .prepare('SELECT receipt_json FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { receipt_json: string | null };
+    expect(row.receipt_json).toBeNull();
+    // Public page still has no receipt.
+    const publicBody = (await server.inject({ method: 'GET', url: `/o/${share_token}` })).json() as {
+      receipt: unknown | null;
+    };
+    expect(publicBody.receipt).toBeNull();
+  });
+
+  it('rejects a receipt co-signed by the OWNER (renter-only, 403)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // The owner authenticates and signs with the owner key. They are a verified
+    // participant but NOT the renter → 403 before any signature check.
+    const claim = buildClaimFromServer(session_id, share_token);
+    const res = await submitReceipt(session_id, signClaim(claim, owner), owner);
+    expect(res.statusCode).toBe(403);
+  });
+
+  it('rejects a receipt whose public key is not the authenticated renter (400)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // The renter authenticates (valid signed headers) but submits SOMEONE ELSE's
+    // public key + a signature made with that other key. deriveAgentId(otherKey)
+    // != the authenticated renter agentId → 400.
+    const stranger = makeAgent(db, 'stranger-agent');
+    const claim = buildClaimFromServer(session_id, share_token);
+    // Sign with the stranger's key, but claim still carries the renter agentId —
+    // the server rebuilds the claim with the DERIVED agentId from the stranger key
+    // and fails the caller-binding check first.
+    const wrongKeyBody = signClaim(claim, stranger);
+    const res = await submitReceipt(session_id, wrongKeyBody, renter);
+    expect(res.statusCode).toBe(400);
+
+    const row = db
+      .prepare('SELECT receipt_json FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { receipt_json: string | null };
+    expect(row.receipt_json).toBeNull();
+  });
+
+  it('rejects a receipt before the session has ended (409)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    // NOTE: not ended — the session is still 'active', so no outcome_json exists.
+
+    // The status guard rejects BEFORE any claim/signature work, so a placeholder
+    // claim signed by the renter is enough to exercise the pre-end 409 path.
+    const placeholderClaim: ReceiptClaim = {
+      session_id,
+      share_token,
+      renter_agent_id: renter.agentId,
+      owner_agent_id: owner.agentId,
+      escrow_id: '',
+      credit_settled: 0,
+      credit_refunded: 100,
+      network_fee: 0,
+      tasks_done: 1,
+      duration_seconds: 0,
+      ended_at: '',
+    };
+    const res = await submitReceipt(session_id, signClaim(placeholderClaim, renter));
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('rejects a duplicate receipt submission (409)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const first = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(first.statusCode).toBe(201);
+
+    // A second submission of the same (valid) receipt is rejected — the receipt
+    // is a one-time co-signature; the attested figures cannot be overwritten.
+    const second = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(second.statusCode).toBe(409);
+  });
+
+  it('rejects an unauthenticated receipt submission (401)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const body = signClaim(claim, renter);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/receipt`,
+      payload: body, // no signed identity headers
+    });
+    expect(res.statusCode).toBe(401);
   });
 });

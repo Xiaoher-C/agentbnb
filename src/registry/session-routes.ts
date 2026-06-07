@@ -10,8 +10,10 @@ import { runPendingMigrations } from '../migrations/runner.js';
 import { registryMigrations } from '../migrations/registry-migrations.js';
 import { tryVerifyIdentity } from './identity-auth.js';
 import { lookupAgent, lookupAgentByOwner, canonicalizeAgentId } from '../identity/agent-identity.js';
-import { holdEscrow, settleEscrowPartial, releaseEscrow } from '../credit/escrow.js';
+import { deriveAgentId } from '../identity/identity.js';
+import { holdEscrow, settleEscrowPartial, releaseEscrow, NETWORK_FEE_RATE } from '../credit/escrow.js';
 import type { PartialSettleResult } from '../credit/escrow.js';
+import { verifyEscrowReceipt } from '../credit/signing.js';
 import { AgentBnBError } from '../types/index.js';
 import { loadSessionConfig } from '../session/session-types.js';
 import type {
@@ -362,6 +364,74 @@ function loadReceipt(session: RentalSessionRow): OutcomeReceipt | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Rebuilds the canonical Verified Outcome Receipt `claim` SERVER-SIDE from the
+ * persisted session row (rental-build-map §3.5).
+ *
+ * The renter only submits `renter_signature` + `renter_public_key`; the claim
+ * itself is NEVER trusted from the request body. This reconstruction is the
+ * single authority for what the renter is attesting, and it MUST be
+ * byte-identical to the claim the Hub canonicalizes and signs (T9,
+ * `hub/src/lib/receipt.ts`) — otherwise `verifyEscrowReceipt` silently returns
+ * false. The cross-impl canonical-JSON lock test
+ * (`src/credit/canonical-cross-impl.test.ts`) guards the serializer parity; this
+ * function guards the *value* parity.
+ *
+ * Money-figure derivation (must match settleEscrowPartial and be reproducible by
+ * the Hub from the OutcomePage summary alone):
+ *   - `spent = min(spent_credits, budget_credits)` — the clamp settleEscrowPartial
+ *     applies. Equals `OutcomePage.summary.credit_used` (the end handler sets
+ *     `credit_used = result.settled + result.fee = spent`).
+ *   - `network_fee = floor(spent * NETWORK_FEE_RATE)` — fee on the spent portion.
+ *   - `credit_settled = spent - network_fee` — net to provider.
+ *   - `credit_refunded = budget_credits - spent` — back to renter.
+ *
+ * ADR-024: the claim carries boundary metadata ONLY — session identifiers,
+ * credit figures, task count, duration, end time. It MUST NEVER contain
+ * conversation content, thread descriptions, file contents, or persona detail.
+ *
+ * @param db - Registry database (for thread / duration lookups).
+ * @param session - The persisted (ended) rental session row.
+ * @param renterAgentId - The verified, signature-derived renter agentId — bound
+ *   into the claim as `renter_agent_id`.
+ * @returns The canonical claim object the renter's signature must cover.
+ */
+function buildReceiptClaim(
+  db: Database.Database,
+  session: RentalSessionRow,
+  renterAgentId: string,
+): OutcomeReceipt['claim'] {
+  const threads = loadThreads(db, session.id);
+  const tasksDone = threads.filter(t => t.status === 'completed').length;
+
+  const startMs = session.started_at
+    ? Date.parse(session.started_at)
+    : Date.parse(session.created_at);
+  const endMs = session.ended_at ? Date.parse(session.ended_at) : Date.now();
+  const durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
+
+  // Money figures: derive from the clamped persisted spend, mirroring
+  // settleEscrowPartial exactly so the renter attests the true ledger movement.
+  const spent = Math.max(0, Math.min(session.spent_credits, session.budget_credits));
+  const networkFee = Math.floor(spent * NETWORK_FEE_RATE);
+  const creditSettled = spent - networkFee;
+  const creditRefunded = session.budget_credits - spent;
+
+  return {
+    session_id: session.id,
+    share_token: session.share_token ?? '',
+    renter_agent_id: renterAgentId,
+    owner_agent_id: session.owner_did,
+    escrow_id: session.escrow_id ?? '',
+    credit_settled: creditSettled,
+    credit_refunded: creditRefunded,
+    network_fee: networkFee,
+    tasks_done: tasksDone,
+    duration_seconds: durationSeconds,
+    ended_at: session.ended_at ?? '',
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +798,7 @@ function rowToListRow(
  *   POST   /api/sessions/:id/end                    — terminate + build outcome
  *   GET    /api/sessions/:id/outcome                — outcome snapshot (auth required)
  *   POST   /api/sessions/:id/rating                 — submit renter rating
+ *   POST   /api/sessions/:id/receipt                — renter co-signs the outcome receipt (renter only)
  *   POST   /api/sessions/:id/threads                — open a task thread
  *   POST   /api/sessions/:id/threads/:tid/complete  — mark thread complete
  *   GET    /api/sessions/:id/messages               — paginated message read (participant only)
@@ -1230,6 +1301,148 @@ export async function sessionRoutesPlugin(
     `).run(ratingId, sessionId, raterDid, verified.row.agent_id, stars, comment ?? '', now);
 
     return reply.code(201).send({ rating_id: ratingId });
+  });
+
+  // POST /api/sessions/:id/receipt — renter co-signs the settled boundary facts
+  fastify.post('/api/sessions/:id/receipt', {
+    schema: {
+      tags: ['rental-sessions'],
+      summary: 'Submit the renter-attested Verified Outcome Receipt (ADR-024)',
+      params: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+      },
+      body: {
+        type: 'object',
+        // The client submits ONLY the signature + public key. The `claim` is
+        // rebuilt server-side from persisted facts (rental-build-map §3.5); a
+        // body-supplied claim would never be trusted, so it is not accepted.
+        required: ['renter_signature', 'renter_public_key'],
+        properties: {
+          renter_signature: { type: 'string', minLength: 1 },
+          renter_public_key: { type: 'string', minLength: 1 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const { id: sessionId } = request.params as { id: string };
+    const { renter_signature, renter_public_key } = request.body as {
+      renter_signature: string;
+      renter_public_key: string;
+    };
+
+    const verified = await requireVerifiedParticipant(db, request, reply, sessionId);
+    if (!verified) return;
+    // Only the renter may co-sign the outcome — the receipt is a renter
+    // attestation (rental-build-map §3.5, mirrors the renter-only rating route).
+    if (!verified.isRenter) {
+      return reply.code(403).send({ error: 'Only the renter may co-sign the outcome receipt' });
+    }
+
+    const { row } = verified;
+
+    // The receipt attests SETTLED facts — refuse until the session has ended.
+    if (row.status !== 'closed' && row.status !== 'settled') {
+      return reply.code(409).send({ error: 'Session must be ended before a receipt can be co-signed' });
+    }
+
+    // Idempotency: a receipt is a one-time co-signature. A second submission is
+    // rejected so the attested figures can never be silently overwritten.
+    if (row.receipt_json) {
+      return reply.code(409).send({ error: 'Receipt already co-signed for this session' });
+    }
+
+    // Re-derive the renter's canonical agentId from the SUBMITTED public key and
+    // bind it to the authenticated caller (rental-build-map §3.5). The hub sends a
+    // hex-encoded SPKI/DER public key — `deriveAgentId` consumes that hex form
+    // directly (it equals what `tryVerifyIdentity` returns), so a mismatch means
+    // the receipt key does not belong to the verified renter → reject 400. This
+    // prevents co-signing a receipt with someone else's key.
+    let renterAgentId: string;
+    try {
+      renterAgentId = deriveAgentId(renter_public_key);
+    } catch {
+      return reply.code(400).send({ error: 'Invalid renter public key' });
+    }
+    if (renterAgentId !== verified.callerAgentId) {
+      return reply
+        .code(400)
+        .send({ error: 'Receipt public key does not match the authenticated renter' });
+    }
+
+    // Rebuild the canonical claim from persisted facts — never trust a
+    // body-supplied claim (rental-build-map §3.5).
+    const claim = buildReceiptClaim(db, row, renterAgentId);
+
+    // Verify the signature over the rebuilt claim BEFORE persisting so an invalid
+    // receipt can never be stored. The hub-sent public key is hex-encoded SPKI/DER
+    // (the same encoding `identity-auth.ts` feeds `verifyEscrowReceipt`):
+    // `Buffer.from(hex)` yields the DER bytes `createPublicKey({ type: 'spki' })`
+    // expects. NOTE: `Buffer.from(x, 'hex')` never throws — it silently drops
+    // invalid/odd-length input — so a try/catch here would be dead code. Validate
+    // the hex shape explicitly (mirrors `identity-auth.ts` `tryVerifyIdentity`)
+    // before decoding so a malformed key is rejected with a precise 400 rather
+    // than producing a truncated Buffer that fails signature verification with a
+    // misleading error. A tampered claim or wrong key still fails verification.
+    if (!/^[0-9a-fA-F]+$/.test(renter_public_key) || renter_public_key.length % 2 !== 0) {
+      return reply.code(400).send({ error: 'Invalid renter public key encoding' });
+    }
+    const publicKeyDer = Buffer.from(renter_public_key, 'hex');
+    const signatureValid = verifyEscrowReceipt(claim, renter_signature, publicKeyDer);
+    if (!signatureValid) {
+      return reply.code(400).send({ error: 'Receipt signature verification failed' });
+    }
+
+    const receipt: OutcomeReceipt = {
+      claim,
+      renter_public_key,
+      renter_signature,
+      signed_at: new Date().toISOString(),
+    };
+
+    // Persist the receipt AND fold it into the cached outcome_json in one
+    // transaction so both `GET /api/sessions/:id/outcome` and the public
+    // `GET /o/:share_token` serve the receipt immediately and atomically.
+    const persist = db.transaction((): void => {
+      const fresh = db
+        .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
+        .get(sessionId);
+      // Re-check inside the transaction to close a race on concurrent submits.
+      if (fresh?.receipt_json) {
+        throw new AgentBnBError('Receipt already co-signed for this session', 'RECEIPT_EXISTS');
+      }
+
+      const receiptJson = JSON.stringify(receipt);
+
+      // Fold the receipt into the cached outcome if one is persisted; otherwise
+      // leave outcome_json untouched (the read paths fall back to a fresh build,
+      // which picks the receipt up via loadReceipt()).
+      let outcomeJson: string | null = fresh?.outcome_json ?? null;
+      if (outcomeJson) {
+        try {
+          const cached = JSON.parse(outcomeJson) as OutcomePage;
+          outcomeJson = JSON.stringify({ ...cached, receipt });
+        } catch {
+          // Corrupt cache — leave as-is; the read path falls back to a fresh build.
+        }
+      }
+
+      db.prepare(
+        'UPDATE rental_sessions SET receipt_json = ?, outcome_json = ? WHERE id = ?',
+      ).run(receiptJson, outcomeJson, sessionId);
+    });
+
+    try {
+      persist();
+    } catch (err: unknown) {
+      if (err instanceof AgentBnBError && err.code === 'RECEIPT_EXISTS') {
+        return reply.code(409).send({ error: 'Receipt already co-signed for this session' });
+      }
+      throw err;
+    }
+
+    return reply.code(201).send({ receipt });
   });
 
   // POST /api/sessions/:id/threads — open a task thread
