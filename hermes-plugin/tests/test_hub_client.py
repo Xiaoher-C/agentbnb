@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -284,3 +285,115 @@ async def test_relay_ws_url_derives_from_base_url_scheme(identity) -> None:
         assert c1.relay_ws_url == "wss://hub.agentbnb.dev/ws"
     async with HubClient("http://localhost:7777", identity) as c2:
         assert c2.relay_ws_url == "ws://localhost:7777/ws"
+
+
+# ---------------------------------------------------------------------------
+# session_mode=true propagation (ADR-024 Layer-3 persistence skip)
+# ---------------------------------------------------------------------------
+
+def _body_capturing_handler(captured: dict[str, Any], status: int, json_body: dict[str, Any]):
+    """Build an httpx handler that records the request body and returns ``json_body``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw = request.read().decode("utf-8")
+        captured["body"] = json.loads(raw) if raw else None
+        return httpx.Response(status, json=json_body)
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_create_session_body_sets_session_mode_true(identity) -> None:
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(
+                captured,
+                201,
+                {"session_id": "s", "share_token": "t", "relay_url": "/ws", "status": "open"},
+            )
+        ),
+    ) as client:
+        await client.create_session(
+            renter_did="did:key:r",
+            owner_did="did:key:o",
+            agent_id="agent-x",
+            duration_min=30,
+            budget_credits=50,
+        )
+    assert captured["body"]["session_mode"] is True
+
+
+@pytest.mark.asyncio
+async def test_open_thread_body_sets_session_mode_true(identity) -> None:
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(captured, 201, {"thread_id": "th-1"})
+        ),
+    ) as client:
+        await client.open_thread("s", "title")
+    assert captured["body"]["session_mode"] is True
+
+
+@pytest.mark.asyncio
+async def test_complete_thread_body_sets_session_mode_true(identity) -> None:
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(captured, 200, {"thread_id": "th-1", "completed_at": "now"})
+        ),
+    ) as client:
+        await client.complete_thread("s", "th-1")
+    assert captured["body"]["session_mode"] is True
+
+
+@pytest.mark.asyncio
+async def test_end_session_body_sets_session_mode_true(identity) -> None:
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(captured, 200, {"session_id": "s", "outcome": {}})
+        ),
+    ) as client:
+        await client.end_session("s")
+    assert captured["body"]["session_mode"] is True
+    assert captured["body"]["end_reason"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_submit_rating_body_sets_session_mode_true(identity) -> None:
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(captured, 201, {"rating_id": "rate-1"})
+        ),
+    ) as client:
+        await client.submit_rating("s", rater_did="did:key:r", stars=5)
+    assert captured["body"]["session_mode"] is True
+    assert captured["body"]["stars"] == 5
+
+
+@pytest.mark.asyncio
+async def test_public_outcome_body_omits_session_mode(identity) -> None:
+    """The unauthenticated public read must not carry the rental flag."""
+    captured: dict[str, Any] = {}
+    async with HubClient(
+        "http://hub.test/",
+        identity,
+        transport=_mock_transport(
+            _body_capturing_handler(captured, 200, {"share_token": "abc", "threads": []})
+        ),
+    ) as client:
+        await client.get_public_outcome("abc")
+    assert captured["body"] is None

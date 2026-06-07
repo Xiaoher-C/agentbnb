@@ -38,6 +38,18 @@ import httpx
 from agentbnb_plugin.identity import AgentBnbIdentity
 
 # ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+# Every rental-session mutation this plugin sends carries ``session_mode: true``
+# so the AgentBnB Hub honours the ADR-024 Layer-3 persistence skip (the core
+# skips ``request_log`` writes when ``session_mode`` is set). See
+# ``src/registry/request-log.ts`` and the regression guard
+# ``src/session/privacy.test.ts`` in the AgentBnB monorepo.
+SESSION_MODE_FLAG = "session_mode"
+
+
+# ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
 
@@ -232,6 +244,7 @@ class HubClient:
             "duration_min": duration_min,
             "budget_credits": budget_credits,
             "current_mode": current_mode,
+            SESSION_MODE_FLAG: True,
         }
         if card_id is not None:
             body["card_id"] = card_id
@@ -254,7 +267,7 @@ class HubClient:
         description: str = "",
     ) -> CreatedThread:
         """POST /api/sessions/:id/threads — open a task thread."""
-        body = {"title": title, "description": description}
+        body = {"title": title, "description": description, SESSION_MODE_FLAG: True}
         data = await self._request(
             "POST", f"/api/sessions/{session_id}/threads", body=body, expect_status=201
         )
@@ -265,7 +278,7 @@ class HubClient:
         await self._request(
             "POST",
             f"/api/sessions/{session_id}/threads/{thread_id}/complete",
-            body=None,
+            body={SESSION_MODE_FLAG: True},
         )
 
     async def end_session(
@@ -280,7 +293,7 @@ class HubClient:
         return await self._request(
             "POST",
             f"/api/sessions/{session_id}/end",
-            body={"end_reason": end_reason},
+            body={"end_reason": end_reason, SESSION_MODE_FLAG: True},
         )
 
     async def get_outcome(self, session_id: str) -> dict[str, Any]:
@@ -301,7 +314,12 @@ class HubClient:
         """
         if not 1 <= stars <= 5:
             raise HubClientError(f"stars must be 1..5, got {stars}")
-        body = {"rater_did": rater_did, "stars": stars, "comment": comment}
+        body = {
+            "rater_did": rater_did,
+            "stars": stars,
+            "comment": comment,
+            SESSION_MODE_FLAG: True,
+        }
         data = await self._request(
             "POST",
             f"/api/sessions/{session_id}/rating",

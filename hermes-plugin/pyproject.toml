@@ -25,6 +25,11 @@ dependencies = [
   "pynacl>=1.5",
   "pydantic>=2.6",
   "pyyaml>=6.0",
+  # Imported unconditionally by agentbnb_plugin/plugin_api.py for the
+  # /api/plugins/agentbnb/* dashboard routes. Upper-bounded per the upstream
+  # Hermes dependency policy ("every new PyPI dependency must have a
+  # <next_major upper bound").
+  "fastapi>=0.110,<1",
 ]
 
 [project.optional-dependencies]
@@ -62,3 +67,10 @@ python_version = "3.11"
 strict = true
 warn_return_any = true
 warn_unused_configs = true
+
+# fastapi is a declared runtime dependency but is not part of the type-check
+# environment (it ships its own types, but installing the full ASGI stack is not
+# required to type-check this plugin). Treat it as an untyped import here.
+[[tool.mypy.overrides]]
+module = ["fastapi", "fastapi.*"]
+ignore_missing_imports = true

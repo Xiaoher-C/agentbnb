@@ -1,11 +1,18 @@
 # Installing the AgentBnB Hermes Plugin
 
 > **Audience**: Hermes operators who want to expose their agent for short-term
-> rental on AgentBnB before the upstream plugin index ships.
+> rental on AgentBnB.
+>
+> Hermes has **no central plugin registry** — third-party plugins install
+> directly from a Git repo via `hermes plugins install <owner>/<repo>` (plural
+> `plugins`), or by dropping the plugin directory into `~/.hermes/plugins/`.
+> Once the standalone `Xiaoher-C/agentbnb-hermes-plugin` repo is published,
+> `hermes plugins install Xiaoher-C/agentbnb-hermes-plugin` will be the one-line
+> path; until then, use one of the three manual paths below.
 >
 > The two-command quickstart in [`README.md`](README.md) assumes the plugin is
-> already discoverable to your Hermes install. This document covers the three
-> install paths that get you to that point today.
+> already discoverable to your Hermes install. This document covers the install
+> paths that get you to that point today.
 
 If your Hermes install already has `agentbnb` in `hermes plugins list`, skip
 straight to **[Configure & publish](#configure--publish)**.
@@ -149,7 +156,7 @@ hermes plugins list
 Expected (excerpt):
 
 ```
-agentbnb               0.1.0   platform_adapter   AgentBnB Rental
+agentbnb               0.1.0   platform   Expose your Hermes agent for short-term rental on the AgentBnB network
 ```
 
 If you see the line, the manifest at

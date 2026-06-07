@@ -193,13 +193,22 @@ def _read_key_file(path: Path) -> dict[str, str | int]:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise IdentityError(f"Identity file at {path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise IdentityError(
+            f"Identity file at {path} must contain a JSON object, got "
+            f"{type(data).__name__}."
+        )
     if data.get("version") != _KEY_FILE_VERSION:
         raise IdentityError(
             f"Identity file version mismatch — got {data.get('version')!r}, expected "
             f"{_KEY_FILE_VERSION}. Delete the file and re-run `hermes agentbnb publish` "
             "to regenerate."
         )
-    return data
+    result: dict[str, str | int] = {}
+    for key, value in data.items():
+        if isinstance(key, str) and isinstance(value, (str, int)):
+            result[key] = value
+    return result
 
 
 def _build_identity_payload(signing_key: SigningKey) -> dict[str, str | int]:

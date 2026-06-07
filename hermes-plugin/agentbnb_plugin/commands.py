@@ -25,6 +25,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, TextIO
 
 from agentbnb_plugin.hub_client import HubClient, HubClientError
 from agentbnb_plugin.identity import (
@@ -113,7 +114,7 @@ async def cmd_publish(
     *,
     config: CommandConfig | None = None,
     rental_md_override: str | os.PathLike[str] | None = None,
-    out=None,
+    out: TextIO | None = None,
 ) -> int:
     """Publish the current Hermes agent as a rentable AgentBnB capability.
 
@@ -162,7 +163,7 @@ async def cmd_publish(
             # addition). We pass through hub_client._request to reuse the
             # signed-headers pipeline. Direct method exposure is added in a
             # follow-up commit once the card schema in TS settles for v10.
-            data = await client._request(  # type: ignore[attr-defined]
+            data = await client._request(
                 "POST", "/api/cards", body=card_payload, expect_status=200
             )
     except HubClientError as exc:
@@ -182,7 +183,7 @@ async def cmd_publish(
 async def cmd_status(
     *,
     config: CommandConfig | None = None,
-    out=None,
+    out: TextIO | None = None,
 ) -> int:
     """Print sync status — DID, balance, recent rental sessions."""
     cfg = config or CommandConfig.from_env()
@@ -202,7 +203,7 @@ async def cmd_status(
 
     try:
         async with HubClient(cfg.hub_url, identity) as client:
-            me = await client._request(  # type: ignore[attr-defined]
+            me = await client._request(
                 "GET", "/me", body=None, expect_status=200
             )
         balance = me.get("balance")
@@ -218,7 +219,7 @@ async def cmd_settle(
     session_id: str,
     *,
     config: CommandConfig | None = None,
-    out=None,
+    out: TextIO | None = None,
 ) -> int:
     """Force settle escrow for a session id (recovery for stuck sessions)."""
     cfg = config or CommandConfig.from_env()
@@ -247,7 +248,7 @@ async def cmd_settle(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _build_card_payload(*, identity: AgentBnbIdentity, profile: RentalProfile) -> dict:
+def _build_card_payload(*, identity: AgentBnbIdentity, profile: RentalProfile) -> dict[str, Any]:
     """Construct the CapabilityCard payload sent to /api/cards.
 
     Minimum viable v10 shape — the full schema continues to live in TS at
