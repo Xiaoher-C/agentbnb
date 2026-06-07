@@ -229,8 +229,9 @@ describe('Relay Bridge', () => {
     const failed = getJob(registryDb, job.id);
     expect(failed!.status).toBe('failed');
 
-    // Voucher used for hold (10 <= 50), release refunds to balance: 100 + 10 = 110
+    // Voucher used for hold (10 <= 50); release refunds to the voucher headroom,
+    // NOT spendable balance, so balance is unchanged at 100 (Gap #1).
     const balance = getBalance(creditDb, 'requester-2');
-    expect(balance).toBe(110);
+    expect(balance).toBe(100);
   });
 });

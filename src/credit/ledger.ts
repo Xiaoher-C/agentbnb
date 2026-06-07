@@ -84,6 +84,15 @@ export function openCreditDb(path: string = ':memory:'): Database.Database {
     // Column already exists — ignore
   }
 
+  // Safe migration: add voucher_id so voucher-funded escrows can refund the
+  // unspent remainder back to the originating voucher instead of leaking it into
+  // the spendable balance (e2e-smoke-2026-06-07 Gap #1).
+  try {
+    db.exec('ALTER TABLE credit_escrow ADD COLUMN voucher_id TEXT');
+  } catch {
+    // Column already exists — ignore
+  }
+
   // Create provider_reliability_metrics table
   ensureReliabilityTable(db);
 
@@ -337,6 +346,34 @@ export function consumeVoucher(
   db.prepare(
     'UPDATE demand_vouchers SET remaining = remaining - ? WHERE id = ? AND remaining >= ?',
   ).run(amount, voucherId, amount);
+}
+
+/**
+ * Restores credits to a voucher (the inverse of {@link consumeVoucher}).
+ *
+ * Used when a voucher-funded escrow is partially settled or fully released: the
+ * unspent remainder must return to the voucher's non-cashable headroom, NEVER to
+ * the spendable balance, otherwise a renter could convert bootstrap-voucher
+ * credits into withdrawable balance (e2e-smoke-2026-06-07 Gap #1 — voucher
+ * double-spend / value leak in the rental loop).
+ *
+ * `remaining` is clamped to the voucher's original `amount` so a restore can
+ * never inflate a voucher beyond what it was issued for. Restoring zero (or a
+ * non-existent voucher) is a no-op.
+ *
+ * @param db - The credit database instance.
+ * @param voucherId - The voucher to restore credits to.
+ * @param amount - Credits to return to the voucher.
+ */
+export function restoreVoucher(
+  db: Database.Database,
+  voucherId: string,
+  amount: number,
+): void {
+  if (amount <= 0) return;
+  db.prepare(
+    'UPDATE demand_vouchers SET remaining = MIN(amount, remaining + ?) WHERE id = ?',
+  ).run(amount, voucherId);
 }
 
 /**

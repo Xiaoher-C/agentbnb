@@ -393,8 +393,9 @@ describe('E2E Canonical Transaction Flow', () => {
     // Execution fails
     expect(result.success).toBe(false);
 
-    // Voucher was used for hold (15 <= 50), release refunds to balance: 50 + 15 = 65
-    expect(getBalance(remoteCreditDb, REMOTE_REQUESTER)).toBe(65);
+    // Voucher was used for hold (15 <= 50); release refunds to the voucher
+    // headroom, NOT spendable balance, so balance is unchanged at 50 (Gap #1).
+    expect(getBalance(remoteCreditDb, REMOTE_REQUESTER)).toBe(50);
     expect(getBalance(remoteCreditDb, REMOTE_PROVIDER)).toBe(0);
 
     // request_log records failure

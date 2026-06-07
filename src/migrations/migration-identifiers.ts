@@ -35,6 +35,7 @@ export const ALLOWED_MIGRATION_COLUMNS: ReadonlySet<string> = new Set([
   'capability_type',
   'agent_id',
   'receipt_json',
+  'voucher_id',
 ]);
 
 /**

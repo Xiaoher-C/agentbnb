@@ -179,9 +179,10 @@ skills:
     expect(body.error.code).toBe(-32603);
     expect(body.error.message).toMatch(/Skill not found/);
 
-    // Voucher used for hold (5 <= remaining voucher), release refunds to balance
+    // Voucher used for hold (5 <= remaining voucher); release refunds to the
+    // voucher headroom, NOT spendable balance, so balance is unchanged (Gap #1).
     const balanceAfter = getBalance(creditDb, REQUESTER);
-    expect(balanceAfter).toBe(balanceBefore + CREDITS_PER_CALL);
+    expect(balanceAfter).toBe(balanceBefore);
   });
 });
 

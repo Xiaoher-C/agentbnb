@@ -40,6 +40,7 @@ describe('creditMigrations — applied identifier safety', () => {
       .all() as Array<{ name: string }>;
 
     expect(escrowCols.map((c) => c.name)).toContain('funding_source');
+    expect(escrowCols.map((c) => c.name)).toContain('voucher_id');
     expect(grantsCols.map((c) => c.name)).toContain('owner');
   });
 
@@ -65,6 +66,7 @@ describe('assertSafeMigrationIdentifiers — allow-list guard', () => {
   it('accepts every (table, column) pair currently used by the migrations', () => {
     const callsites: Array<[string, string, string]> = [
       ['credit_escrow', 'funding_source', "TEXT NOT NULL DEFAULT 'balance'"],
+      ['credit_escrow', 'voucher_id', 'TEXT'],
       ['credit_grants', 'owner', 'TEXT'],
       ['request_log', 'skill_id', 'TEXT'],
       ['request_log', 'action_type', 'TEXT'],

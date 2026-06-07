@@ -110,8 +110,9 @@ describe('settlement protocol', () => {
 
       releaseRequesterEscrow(requesterDb, escrowId);
 
-      // Release refunds to balance, so balance goes to 110 (100 + 10 refund from voucher-funded escrow)
-      expect(getBalance(requesterDb, 'requester')).toBe(110);
+      // Gap #1: a voucher-funded hold refunds to the VOUCHER, not the spendable
+      // balance — so balance stays 100 (the old leak pushed it to 110).
+      expect(getBalance(requesterDb, 'requester')).toBe(100);
       const escrow = getEscrowStatus(requesterDb, escrowId);
       expect(escrow!.status).toBe('released');
     });
@@ -155,9 +156,10 @@ describe('settlement protocol', () => {
       const escrowId = holdEscrow(requesterDb, 'requester', 10, 'card-001');
 
       // Execution fails -- provider does NOT record earning
-      // Requester releases escrow (refund to balance: 100 + 10 = 110)
+      // Requester releases escrow. The hold was voucher-funded (balance stayed
+      // 100), so the refund returns to the voucher, NOT the balance (Gap #1).
       releaseRequesterEscrow(requesterDb, escrowId);
-      expect(getBalance(requesterDb, 'requester')).toBe(110);
+      expect(getBalance(requesterDb, 'requester')).toBe(100);
       expect(getBalance(providerDb, 'provider')).toBe(0);
     });
   });

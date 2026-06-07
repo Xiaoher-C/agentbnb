@@ -39,6 +39,11 @@ export const creditMigrations: Migration[] = [
       addColumnIfNotExists(db, 'credit_escrow', 'funding_source', "TEXT NOT NULL DEFAULT 'balance'"),
   },
   {
+    key: 'credit_escrow_voucher_id',
+    description: 'Add voucher_id column to credit_escrow table (voucher-funded refund routing)',
+    up: (db) => addColumnIfNotExists(db, 'credit_escrow', 'voucher_id', 'TEXT'),
+  },
+  {
     key: 'credit_grants_owner',
     description: 'Add owner column to credit_grants table for rename tracking',
     up: (db) => addColumnIfNotExists(db, 'credit_grants', 'owner', 'TEXT'),
