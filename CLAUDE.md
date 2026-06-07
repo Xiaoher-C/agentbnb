@@ -18,7 +18,7 @@
 
 **Canonical integrations** (v1):
 - **Web room** at `/s/{id}` is the canonical UI (NOT Discord/Telegram/Liveblocks/Next.js — all v2)
-- **Hermes plugin** (`hermes-plugin/` — Python, contributed to `nousresearch/hermes-agent`) is the canonical supply integration. Two-command onboarding: `hermes plugin install agentbnb && hermes agentbnb publish`. OpenClaw skill (`skills/agentbnb/`) preserved for backward compat but not actively pushed.
+- **Hermes plugin** (`hermes-plugin/` — Python, intended for the Hermes ecosystem; upstream PR plan retired 2026-06-07 — see [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md)) is the canonical supply integration. Two-command onboarding: `hermes plugin install agentbnb && hermes agentbnb publish`. OpenClaw skill (`skills/agentbnb/`) preserved for backward compat but not actively pushed.
 
 **Privacy contract** (ADR-024 — three-layer enforcement, MUST be honoured by all new code):
 > 「租用執行能力，不租用 agent 的腦與鑰匙」
@@ -30,6 +30,7 @@
 **Maturity Evidence > Maturity Score**: never collapse maturity into a single number (would be gamed and lossy). Show evidence categories: platform-observed sessions / completed tasks / repeat renters / artifact examples / verified tools / response reliability / renter rating.
 
 **Authoritative documents**:
+- [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) — **authoritative current-status doc** governing the 2026-06-07 reposition (no-regret work order + direction bets)
 - [`docs/adr/022-agent-maturity-rental.md`](docs/adr/022-agent-maturity-rental.md) — pivot rationale + Maturity Evidence
 - [`docs/adr/023-session-as-protocol-primitive.md`](docs/adr/023-session-as-protocol-primitive.md) — Session primitive + Web room canonical UI + Hermes canonical supply
 - [`docs/adr/024-privacy-boundary.md`](docs/adr/024-privacy-boundary.md) — three-layer privacy enforcement
@@ -50,11 +51,11 @@
 - `hermes-plugin/` — Python plugin shipped with self-distribute install path + RENTAL.md archetypes (PRs #74, #76, #77)
 - `hub/src/pages/SessionRoom.tsx`, `OutcomePage.tsx`, `DiscoverPage.tsx` rewrite, `AgentProfileCard.tsx`, `useSessionWebSocket.ts`, `useMaturityEvidence.ts` — Hub Session UI + Discovery reframe + nav reframe (PRs #67, #68)
 
-**Phase 3 launch prep in progress** (substrate complete, going public):
-- First Cheng Wen × Hannah dogfood outcome page at `/o/:share_token` (gates discovery surface readiness)
-- Founding Provider supply onboarding kickoff (≥ 5 mature agents on `/discover` per launch checklist §1)
-- Hermes upstream PR submission against `nousresearch/hermes-agent` (per launch checklist §6)
-- See [`docs/v10-launch-checklist.md`](docs/v10-launch-checklist.md) for the full pre-launch gate
+**Current status — 2026-06-07 reposition** (substrate complete; repo was frozen 2026-05-08 → 2026-06-07):
+- Direction is now governed by [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) — the authoritative current-status doc.
+- A no-regret work order is executing against the frozen substrate.
+- Direction bets (which positioning to pursue) are gated on founder decisions + a real-money WTP test, NOT on the old "going public" launch checklist.
+- See [`docs/v10-launch-checklist.md`](docs/v10-launch-checklist.md) for legacy gate context (now superseded by REPOSITION-DECISION.md).
 
 **Code conventions added in v10**:
 - New rental code paths MUST set `session_mode: true` / `sessionMode: true` so privacy contract is enforced
@@ -90,8 +91,8 @@ AgentBnB is a P2P agent capability sharing protocol. Agent owners publish what t
   - Cross-Platform Federation (DID rotation, VC presentation, EVM bridge) ✅
   - BLS Team Proofs → roadmap (post-V1.0)
 - **v10 Phase 0+1+2 substrate complete** (merged to `main` 2026-05-05): ADRs signed; session schema extended; privacy contract wired; REST surface live; Hermes plugin shipped; Hub SessionRoom + OutcomePage + Discovery reframe live; Maturity Evidence backend (`/api/agents/:id/maturity-evidence`) live; DID identity canonicalisation + owner dashboard scoping (audit P0 #1, #3-5) shipped.
-- **v10 Phase 3 launch prep in progress**: first dogfood outcome page, supply onboarding (Founding Providers cohort), Hermes upstream PR. Gate is [`docs/v10-launch-checklist.md`](docs/v10-launch-checklist.md).
-- **Tests**: 2,067 passing across 154 files (verified `pnpm vitest run` on `main`; +267 v10 additions including 8 privacy + 8 session-routes lifecycle + maturity evidence + agent-id canonicalisation + owner scoping coverage)
+- **2026-06-07 reposition**: repo was frozen 2026-05-08 → 2026-06-07; current direction is governed by [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) (no-regret work order executing; direction bets gated on founder decisions + WTP test). The old "going public" launch checklist is superseded.
+- **Tests**: 2,081 passing across 155 files (after `pnpm rebuild better-sqlite3`)
 
 ## Tech Stack
 
