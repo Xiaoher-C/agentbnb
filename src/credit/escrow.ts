@@ -288,6 +288,160 @@ export function settleEscrow(
 }
 
 /**
+ * Result of a partial escrow settlement.
+ */
+export interface PartialSettleResult {
+  /** Net credits transferred to the provider (spent portion minus network fee). */
+  settled: number;
+  /** Credits refunded back to the renter (held budget minus spent portion). */
+  refunded: number;
+  /** Network fee taken from the spent portion. */
+  fee: number;
+}
+
+/**
+ * Settles an escrow PARTIALLY — pays the provider only the spent portion (net of
+ * the network fee) and refunds the unspent remainder to the original requester.
+ *
+ * This is the rental-session settlement primitive (Issue #93 fix). Unlike
+ * {@link settleEscrow}, which always settles the full held `escrow.amount` to the
+ * provider, this function honours the "settle spent / refund remainder" contract:
+ * the renter only pays for what was actually consumed.
+ *
+ * Semantics (single atomic transaction, mirroring {@link settleEscrow}):
+ * - `spent` is clamped to `[0, escrow.amount]`.
+ * - `spent === 0` → behaves exactly like {@link releaseEscrow} (status `released`,
+ *   full refund, `refund` transaction). No provider credit, no fee.
+ * - `spent === escrow.amount` → equivalent to {@link settleEscrow} (full settle,
+ *   zero refund).
+ * - `0 < spent < escrow.amount` → provider receives `spent - fee`, treasury
+ *   receives `fee = floor(spent * NETWORK_FEE_RATE)`, renter is refunded
+ *   `escrow.amount - spent`. The network fee and the first-provider bonus apply
+ *   to the SPENT portion only, never the held budget.
+ *
+ * @param db - The credit database instance.
+ * @param escrowId - The escrow ID to settle.
+ * @param recipientOwner - Agent identifier who will receive the spent credits.
+ * @param spentAmount - Credits actually consumed during the session.
+ * @returns The amounts moved: `{ settled, refunded, fee }`.
+ * @throws {AgentBnBError} with code 'ESCROW_NOT_FOUND' if escrow does not exist.
+ * @throws {AgentBnBError} with code 'ESCROW_ALREADY_SETTLED' if escrow is already terminal.
+ */
+export function settleEscrowPartial(
+  db: Database.Database,
+  escrowId: string,
+  recipientOwner: string,
+  spentAmount: number,
+): PartialSettleResult {
+  const canonicalRecipientOwner = canonicalizeCreditOwner(db, recipientOwner);
+  const now = new Date().toISOString();
+
+  const settle = db.transaction((): PartialSettleResult => {
+    const escrow = getEscrowForMutation(db, escrowId);
+    assertEscrowCanFinalize(escrow);
+
+    const spent = Math.max(0, Math.min(spentAmount, escrow.amount));
+
+    // Nothing spent → full refund (release semantics).
+    if (spent === 0) {
+      db.prepare(
+        'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+      ).run(escrow.amount, now, escrow.owner);
+
+      db.prepare(
+        'UPDATE credit_escrow SET status = ?, settled_at = ? WHERE id = ?',
+      ).run('released', now, escrowId);
+
+      db.prepare(
+        'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(randomUUID(), escrow.owner, escrow.amount, 'refund', escrowId, now);
+
+      return { settled: 0, refunded: escrow.amount, fee: 0 };
+    }
+
+    // Network fee on the SPENT portion only.
+    const feeAmount = Math.floor(spent * NETWORK_FEE_RATE);
+    const providerAmount = spent - feeAmount;
+    const refundAmount = escrow.amount - spent;
+
+    // Credit recipient (capability owner) — INSERT OR IGNORE in case they don't have a balance row yet
+    db.prepare(
+      'INSERT OR IGNORE INTO credit_balances (owner, balance, updated_at) VALUES (?, 0, ?)',
+    ).run(canonicalRecipientOwner, now);
+
+    db.prepare(
+      'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+    ).run(providerAmount, now, canonicalRecipientOwner);
+
+    // Credit platform treasury with fee
+    if (feeAmount > 0) {
+      db.prepare(
+        'INSERT OR IGNORE INTO credit_balances (owner, balance, updated_at) VALUES (?, 0, ?)',
+      ).run('platform_treasury', now);
+      db.prepare(
+        'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+      ).run(feeAmount, now, 'platform_treasury');
+      db.prepare(
+        'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(randomUUID(), 'platform_treasury', feeAmount, 'network_fee', escrowId, now);
+    }
+
+    // Refund the unspent remainder to the original requester.
+    if (refundAmount > 0) {
+      db.prepare(
+        'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+      ).run(refundAmount, now, escrow.owner);
+      db.prepare(
+        'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(randomUUID(), escrow.owner, refundAmount, 'refund', escrowId, now);
+    }
+
+    // Mark escrow as settled
+    db.prepare(
+      'UPDATE credit_escrow SET status = ?, settled_at = ? WHERE id = ?',
+    ).run('settled', now, escrowId);
+
+    // Log settlement for recipient (providerAmount, not full)
+    db.prepare(
+      'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(randomUUID(), canonicalRecipientOwner, providerAmount, 'settlement', escrowId, now);
+
+    // First Provider Bonus — computed on providerAmount (spent portion), not full budget.
+    let providerNum = getProviderNumber(db, canonicalRecipientOwner);
+    if (providerNum === null) {
+      providerNum = registerProvider(db, canonicalRecipientOwner);
+    }
+    const bonus = getProviderBonus(providerNum);
+    if (bonus > 1.0) {
+      const bonusAmount = Math.floor(providerAmount * (bonus - 1));
+      if (bonusAmount > 0) {
+        // Bonus comes from platform_treasury
+        db.prepare(
+          'INSERT OR IGNORE INTO credit_balances (owner, balance, updated_at) VALUES (?, 0, ?)',
+        ).run('platform_treasury', now);
+        db.prepare(
+          'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+        ).run(bonusAmount, now, canonicalRecipientOwner);
+        db.prepare(
+          'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(randomUUID(), canonicalRecipientOwner, bonusAmount, 'provider_bonus', escrowId, now);
+      }
+    }
+
+    // Update reliability metrics — record successful hire
+    try {
+      recordSuccessfulHire(db, canonicalRecipientOwner, escrow.owner);
+    } catch {
+      // Non-fatal — metrics collection should not block settlement
+    }
+
+    return { settled: providerAmount, refunded: refundAmount, fee: feeAmount };
+  });
+
+  return settle();
+}
+
+/**
  * Releases an escrow — refunds credits back to the requester on failed execution.
  * Sets escrow status to 'released'.
  *
