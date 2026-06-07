@@ -3,6 +3,39 @@ import { holdEscrow, settleEscrowPartial, releaseEscrow } from '../credit/escrow
 import type { SessionPricingModel } from './session-types.js';
 
 /**
+ * Structured record emitted when a money-relevant escrow anomaly is detected
+ * (e.g. lost in-memory tracking forcing a safe full-refund). Carries the escrow
+ * boundary facts needed to reconcile against the persisted spend ledger — never
+ * conversation content (ADR-024).
+ */
+export interface SessionEscrowAnomaly {
+  readonly event: 'lost_tracking_full_refund';
+  readonly escrowId: string;
+  readonly providerOwner: string;
+  readonly detail: string;
+}
+
+/**
+ * Sink for {@link SessionEscrowAnomaly} records. Injected so the money path emits
+ * structured, queryable telemetry instead of `console.warn`. Defaults to a sink
+ * that forwards through `process.emitWarning` with a stable structured type, so
+ * anomalies remain observable without an ad-hoc `console` call.
+ */
+export type SessionEscrowAnomalySink = (anomaly: SessionEscrowAnomaly) => void;
+
+/**
+ * Default anomaly sink: forward through `process.emitWarning` with a stable type
+ * tag so lost-tracking events are surfaced via the Node diagnostics channel
+ * (capturable by `process.on('warning')`) rather than raw stdout logging.
+ */
+const defaultAnomalySink: SessionEscrowAnomalySink = (anomaly) => {
+  process.emitWarning(
+    `${anomaly.detail} (escrow=${anomaly.escrowId}, provider=${anomaly.providerOwner})`,
+    { type: 'AgentBnBSessionEscrowAnomaly', code: anomaly.event },
+  );
+};
+
+/**
  * Session-specific credit escrow.
  *
  * Wraps the existing escrow system to support incremental deduction during
@@ -14,7 +47,16 @@ export class SessionEscrow {
   /** escrowId → { budget, spent } */
   private tracking = new Map<string, { budget: number; spent: number }>();
 
-  constructor(private creditDb: Database.Database) {}
+  /**
+   * @param creditDb - Open credit ledger database.
+   * @param onAnomaly - Optional structured sink for money-relevant anomalies
+   *   (lost tracking forcing a safe full refund). Defaults to a
+   *   `process.emitWarning`-backed sink so production never depends on `console`.
+   */
+  constructor(
+    private creditDb: Database.Database,
+    private onAnomaly: SessionEscrowAnomalySink = defaultAnomalySink,
+  ) {}
 
   /**
    * Hold the full session budget in escrow.
@@ -62,13 +104,19 @@ export class SessionEscrow {
       //
       // MONEY OUTCOME: provider receives 0, renter is refunded the full budget.
       // This is the safe default (never over-pay), but it under-pays the provider
-      // for any work whose spend was only tracked in memory. Surface it loudly so
-      // a lost-tracking event is never silently misread as a correct settlement.
-      console.warn(
-        `[agentbnb] SessionEscrow.settle: no in-memory tracking for escrow ${escrowId} ` +
-          `(provider ${providerOwner}) — refunding renter in full, provider paid 0. ` +
-          `Lost tracking likely from a process restart; reconcile via the REST spend ledger.`,
-      );
+      // for any work whose spend was only tracked in memory. Surface it through
+      // the structured anomaly sink so a lost-tracking event is queryable
+      // alongside the credit ledger telemetry and never silently misread as a
+      // correct settlement (no `console.*` in the production money path).
+      this.onAnomaly({
+        event: 'lost_tracking_full_refund',
+        escrowId,
+        providerOwner,
+        detail:
+          'SessionEscrow.settle: no in-memory tracking — refunding renter in full, ' +
+          'provider paid 0. Lost tracking likely from a process restart; ' +
+          'reconcile via the REST spend ledger.',
+      });
       releaseEscrow(this.creditDb, escrowId);
       return;
     }
