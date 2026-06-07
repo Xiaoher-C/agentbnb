@@ -2,6 +2,14 @@
  * MCP tools: agentbnb_session_open, agentbnb_session_send, agentbnb_session_end
  *
  * Interactive agent-to-agent sessions via the WebSocket relay.
+ *
+ * NOTE (v10): these relay tools require a live `relayClient` on the context
+ * (only present when the agent is running `agentbnb serve`) and hard-error
+ * otherwise. For RENTING a mature agent — the v10 product path — use the
+ * REST-backed rental tools in `./rental.ts` (`agentbnb_rental_create` etc.),
+ * which work over plain HTTP with no relay and drive the full money loop +
+ * Verified Outcome Receipt. These relay tools remain for live multi-turn
+ * messaging once a session exists.
  */
 
 import { z } from 'zod';

@@ -1,9 +1,20 @@
 /**
  * AgentBnB MCP Server
  *
- * Exposes AgentBnB as 6 MCP tools over stdio transport.
- * Enables Claude Code, Cursor, Windsurf, and Cline to interact with the
- * AgentBnB network natively.
+ * Exposes AgentBnB over stdio transport so any agent harness (Claude Code,
+ * Cursor, Windsurf, Cline, Hermes, Codex) can interact with the AgentBnB
+ * network natively. The MCP server is the cross-harness DEMAND surface: it runs
+ * on the renter's machine with the renter's local key and acts as a renter-side
+ * client of the Hub REST API.
+ *
+ * Tool families:
+ *   - Capability tools (legacy P2P skill calls): discover, status, publish,
+ *     request, conduct, serve_skill.
+ *   - Rental tools (v10 Agent Maturity Rental — the canonical product): a full
+ *     renter-side lifecycle over the REST surface (`src/registry/session-routes.ts`):
+ *     rental_discover, rental_view_agent, rental_create, rental_add_task,
+ *     rental_complete_task, rental_end, rental_get_outcome,
+ *     rental_get_public_outcome. See `src/mcp/tools/rental.ts`.
  *
  * IMPORTANT: All logging goes to stderr. stdout is reserved for MCP JSON-RPC protocol.
  */
@@ -21,6 +32,7 @@ import type { ConsumerSessionState } from '../autonomy/consumer-autonomy.js';
 import { registerDiscoverTool } from './tools/discover.js';
 import { registerStatusTool } from './tools/status.js';
 import { registerPublishTool } from './tools/publish.js';
+import { registerRentalTools } from './tools/rental.js';
 
 /** Package version — injected at build time, falls back for dev mode. */
 const VERSION =
@@ -45,7 +57,8 @@ export interface McpServerContext {
 
 /**
  * Starts the AgentBnB MCP server over stdio transport.
- * Loads config, ensures identity, registers all 6 tools, and connects.
+ * Loads config, ensures identity, registers the capability tools, the v10
+ * rental lifecycle tools, and the legacy relay session tools, then connects.
  *
  * @returns Promise that resolves when the server is connected and ready.
  */
@@ -71,10 +84,14 @@ export async function startMcpServer(): Promise<void> {
     consumerSession: createSessionState(),
   };
 
-  // Register all 6 tools
+  // Capability (legacy P2P) tools
   registerDiscoverTool(server, ctx);
   registerStatusTool(server, ctx);
   registerPublishTool(server, ctx);
+
+  // Rental (v10) tools — renter-side client of the Hub REST surface. These are
+  // the canonical product path and work over plain HTTP (no relay required).
+  registerRentalTools(server, ctx);
 
   // Action tools imported dynamically to avoid circular deps at module load
   const { registerRequestTool } = await import('./tools/request.js');
