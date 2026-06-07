@@ -19,6 +19,7 @@ export const ALLOWED_MIGRATION_TABLES: ReadonlySet<string> = new Set([
   'credit_grants',
   'request_log',
   'provider_events',
+  'rental_sessions',
 ]);
 
 /** Columns that may be added by `addColumnIfNotExists`. */
@@ -33,6 +34,7 @@ export const ALLOWED_MIGRATION_COLUMNS: ReadonlySet<string> = new Set([
   'role',
   'capability_type',
   'agent_id',
+  'receipt_json',
 ]);
 
 /**

@@ -288,4 +288,11 @@ export const registryMigrations: Migration[] = [
       `);
     },
   },
+  // -- v10 Verified Outcome Receipt (ADR-024 boundary-facts-only) --
+  {
+    key: 'rental_sessions_add_receipt_json',
+    description:
+      'Add receipt_json column to rental_sessions for the renter-attested Verified Outcome Receipt',
+    up: (db) => addColumnIfNotExists(db, 'rental_sessions', 'receipt_json', 'TEXT'),
+  },
 ];
