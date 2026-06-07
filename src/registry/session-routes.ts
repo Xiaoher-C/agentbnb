@@ -8,6 +8,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runPendingMigrations } from '../migrations/runner.js';
 import { registryMigrations } from '../migrations/registry-migrations.js';
+import { tryVerifyIdentity } from './identity-auth.js';
+import { lookupAgent } from '../identity/agent-identity.js';
 import type {
   Thread,
   Rating,
@@ -228,14 +230,6 @@ function loadThreads(db: Database.Database, sessionId: string): Thread[] {
   return rows.map(rowToThread);
 }
 
-function loadSession(db: Database.Database, id: string): SessionDTO | null {
-  const row = db
-    .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
-    .get(id);
-  if (!row) return null;
-  return rowToSession(row, loadThreads(db, id));
-}
-
 function loadRating(db: Database.Database, sessionId: string): Rating | null {
   const row = db
     .prepare<[string], RentalRatingRow>(
@@ -356,6 +350,108 @@ function requireParticipant(
     return null;
   }
   return row;
+}
+
+/**
+ * Computes the set of identity strings that a verified caller may legitimately
+ * present as a session participant.
+ *
+ * The rental session columns are named `*_did` but their values are NOT uniform
+ * (see rental-build-map §2.4):
+ *   - `renter_did` is the canonical 16-hex agentId (Hub stores `session.agentId`).
+ *   - `owner_did` is the capability-card `owner` string — a display/owner name,
+ *     NOT necessarily a derived agentId.
+ *
+ * `tryVerifyIdentity` only ever returns the caller's bare 16-hex agentId. To
+ * avoid wrongly 403-ing the legitimate owner whose row stores an owner name, we
+ * expand the verified agentId into every alias that *uniquely* resolves to the
+ * same agent via the `agents` table: the bare agentId, its Hub `agent-<hex>`
+ * form, and the registered `legacy_owner`. This mirrors the alias set
+ * `owner-routes` already uses for the same mapping wrinkle (`resolveScopingIdentity`).
+ *
+ * SECURITY: we deliberately do NOT include `display_name`. Unlike `agent_id`
+ * (primary key) and `legacy_owner` (a 1:1 registered owner string), the
+ * `display_name` column has no UNIQUE constraint, so two distinct agents may
+ * share one. Treating it as an access alias would let agent B — sharing agent
+ * A's display name — match A's `owner_did` and gain access to A's session as a
+ * non-participant. Identity matching must only use columns with a unique
+ * mapping back to a single agentId.
+ *
+ * @param db - Registry database (holds the `agents` table).
+ * @param agentId - Canonical 16-hex agentId returned by `tryVerifyIdentity`.
+ * @returns The set of identity strings the caller may match a participant by.
+ */
+function callerIdentityAliases(db: Database.Database, agentId: string): Set<string> {
+  const aliases = new Set<string>();
+  aliases.add(agentId);
+  aliases.add(`agent-${agentId}`);
+
+  const known = lookupAgent(db, agentId);
+  if (known?.legacy_owner) {
+    aliases.add(known.legacy_owner);
+  }
+
+  return aliases;
+}
+
+/** Outcome of resolving a verified participant against a session row. */
+interface VerifiedParticipant {
+  /** The full session row. */
+  row: RentalSessionRow;
+  /** Canonical 16-hex agentId of the verified caller. */
+  callerAgentId: string;
+  /** Whether the caller authenticated as the renter side. */
+  isRenter: boolean;
+  /** Whether the caller authenticated as the owner side. */
+  isOwner: boolean;
+}
+
+/**
+ * Loads a session and confirms the caller is a verified participant.
+ *
+ * Unlike the legacy {@link requireParticipant} (which trusts an unsigned
+ * `x-agent-did` header), this performs full Ed25519 signature verification via
+ * {@link tryVerifyIdentity} and then matches the verified agentId against the
+ * session's participants, tolerating the DID↔owner-name mapping (§2.4).
+ *
+ * Replies with 401 (unauthenticated), 404 (no such session), or 403
+ * (authenticated but not a participant) and returns `null` on any failure.
+ *
+ * @param db - Registry database.
+ * @param request - Fastify request carrying signed identity headers.
+ * @param reply - Fastify reply used to send error responses.
+ * @param sessionId - Session id from the route params.
+ * @returns The verified participant context, or `null` if rejected.
+ */
+async function requireVerifiedParticipant(
+  db: Database.Database,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  sessionId: string,
+): Promise<VerifiedParticipant | null> {
+  const auth = await tryVerifyIdentity(request, { agentDb: db });
+  if (!auth.valid) {
+    reply.code(401).send({ error: 'Verified identity required', reason: auth.reason });
+    return null;
+  }
+
+  const row = db
+    .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
+    .get(sessionId);
+  if (!row) {
+    reply.code(404).send({ error: 'Session not found' });
+    return null;
+  }
+
+  const aliases = callerIdentityAliases(db, auth.agentId);
+  const isRenter = aliases.has(row.renter_did);
+  const isOwner = aliases.has(row.owner_did);
+  if (!isRenter && !isOwner) {
+    reply.code(403).send({ error: 'Not a session participant' });
+    return null;
+  }
+
+  return { row, callerAgentId: auth.agentId, isRenter, isOwner };
 }
 
 function rowToMessage(row: SessionMessageRow): SessionMessage {
@@ -559,7 +655,10 @@ export async function sessionRoutesPlugin(
       summary: 'Create a new rental session (ADR-022 / ADR-023)',
       body: {
         type: 'object',
-        required: ['renter_did', 'owner_did', 'agent_id', 'duration_min', 'budget_credits'],
+        // renter_did is no longer required from the body — it is derived from the
+        // verified caller identity (§2.5). It is accepted but ignored for
+        // backward compatibility with existing clients.
+        required: ['owner_did', 'agent_id', 'duration_min', 'budget_credits'],
         properties: {
           renter_did: { type: 'string', minLength: 1 },
           owner_did: { type: 'string', minLength: 1 },
@@ -573,6 +672,16 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const input = request.body as CreateSessionInput;
+
+    // The creator is always the renter. Bind `renter_did` to the verified
+    // identity rather than trusting the request body (§2.5) so a caller can
+    // never open a session impersonating another renter.
+    const auth = await tryVerifyIdentity(request, { agentDb: db });
+    if (!auth.valid) {
+      return reply.code(401).send({ error: 'Verified identity required', reason: auth.reason });
+    }
+    const renterDid = auth.agentId;
+
     const id = randomUUID();
     const shareToken = randomUUID();
     const now = new Date().toISOString();
@@ -585,7 +694,7 @@ export async function sessionRoutesPlugin(
       VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, ?, 0, ?, ?, NULL, NULL, NULL, NULL, ?)
     `).run(
       id,
-      input.renter_did,
+      renterDid,
       input.owner_did,
       input.agent_id,
       input.card_id ?? null,
@@ -730,10 +839,9 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = loadSession(db, id);
-    if (!session) {
-      return reply.code(404).send({ error: 'Session not found' });
-    }
+    const verified = await requireVerifiedParticipant(db, request, reply, id);
+    if (!verified) return;
+    const session = rowToSession(verified.row, loadThreads(db, id));
     return reply.send(session);
   });
 
@@ -761,12 +869,9 @@ export async function sessionRoutesPlugin(
     const { id } = request.params as { id: string };
     const body = (request.body ?? {}) as { end_reason?: string };
 
-    const row = db
-      .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
-      .get(id);
-    if (!row) {
-      return reply.code(404).send({ error: 'Session not found' });
-    }
+    const verified = await requireVerifiedParticipant(db, request, reply, id);
+    if (!verified) return;
+    const { row } = verified;
     if (row.status === 'closed' || row.status === 'settled') {
       return reply.code(409).send({ error: 'Session already ended' });
     }
@@ -803,12 +908,9 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const row = db
-      .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
-      .get(id);
-    if (!row) {
-      return reply.code(404).send({ error: 'Session not found' });
-    }
+    const verified = await requireVerifiedParticipant(db, request, reply, id);
+    if (!verified) return;
+    const { row } = verified;
 
     // Prefer persisted outcome (post-end) over fresh-built (in-progress)
     if (row.outcome_json) {
@@ -833,7 +935,9 @@ export async function sessionRoutesPlugin(
       },
       body: {
         type: 'object',
-        required: ['rater_did', 'stars'],
+        // rater_did is no longer required/trusted from the body — it is bound to
+        // the verified caller identity (§2.5). Accepted but ignored.
+        required: ['stars'],
         properties: {
           rater_did: { type: 'string', minLength: 1 },
           stars: { type: 'integer', minimum: 1, maximum: 5 },
@@ -843,25 +947,28 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id: sessionId } = request.params as { id: string };
-    const { rater_did, stars, comment } = request.body as {
-      rater_did: string;
+    const { stars, comment } = request.body as {
       stars: number;
       comment?: string;
     };
 
-    const session = db
-      .prepare<[string], RentalSessionRow>('SELECT id, agent_id FROM rental_sessions WHERE id = ?')
-      .get(sessionId);
-    if (!session) {
-      return reply.code(404).send({ error: 'Session not found' });
+    const verified = await requireVerifiedParticipant(db, request, reply, sessionId);
+    if (!verified) return;
+    // Only the renter may rate the rented agent (§2.5).
+    if (!verified.isRenter) {
+      return reply.code(403).send({ error: 'Only the renter may submit a rating' });
     }
 
+    // Bind the rater to the verified caller — never trust a body-supplied
+    // `rater_did`, which would otherwise let a caller attribute a rating to
+    // someone else (§2.5 rating-spoofing fix).
+    const raterDid = verified.row.renter_did;
     const ratingId = randomUUID();
     const now = new Date().toISOString();
     db.prepare(`
       INSERT INTO rental_ratings (id, session_id, rater_did, rated_agent_id, stars, comment, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(ratingId, sessionId, rater_did, session.agent_id, stars, comment ?? '', now);
+    `).run(ratingId, sessionId, raterDid, verified.row.agent_id, stars, comment ?? '', now);
 
     return reply.code(201).send({ rating_id: ratingId });
   });
@@ -889,12 +996,8 @@ export async function sessionRoutesPlugin(
     const { id: sessionId } = request.params as { id: string };
     const { title, description } = request.body as { title: string; description?: string };
 
-    const session = db
-      .prepare<[string], { id: string }>('SELECT id FROM rental_sessions WHERE id = ?')
-      .get(sessionId);
-    if (!session) {
-      return reply.code(404).send({ error: 'Session not found' });
-    }
+    const verified = await requireVerifiedParticipant(db, request, reply, sessionId);
+    if (!verified) return;
 
     const threadId = randomUUID();
     const now = new Date().toISOString();
@@ -921,13 +1024,21 @@ export async function sessionRoutesPlugin(
       },
     },
   }, async (request, reply) => {
-    const { tid } = request.params as { id: string; tid: string };
+    const { id: sessionId, tid } = request.params as { id: string; tid: string };
+
+    const verified = await requireVerifiedParticipant(db, request, reply, sessionId);
+    if (!verified) return;
+
     const now = new Date().toISOString();
+    // Scope the completion to BOTH the thread id AND the session id (§2.5). The
+    // previous query ignored `:id`, so any thread in any session could be marked
+    // complete from any session route — inflating `tasks_done` on public
+    // Outcome Pages.
     const result = db.prepare(`
       UPDATE rental_threads
       SET status = 'completed', completed_at = ?
-      WHERE id = ? AND status = 'in_progress'
-    `).run(now, tid);
+      WHERE id = ? AND session_id = ? AND status = 'in_progress'
+    `).run(now, tid, sessionId);
 
     if (result.changes === 0) {
       return reply.code(404).send({ error: 'Thread not found or already completed' });
