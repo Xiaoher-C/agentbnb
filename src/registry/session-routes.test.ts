@@ -21,6 +21,8 @@ import { signRequest } from './identity-auth.js';
 import { generateKeyPair } from '../credit/signing.js';
 import { deriveAgentId } from '../identity/identity.js';
 import { createAgentRecord } from '../identity/agent-identity.js';
+import { openCreditDb } from '../credit/ledger.js';
+import { getEscrowStatus } from '../credit/escrow.js';
 
 async function buildServer(db: Database.Database): Promise<FastifyInstance> {
   const fastify = Fastify({ logger: false });
@@ -223,9 +225,11 @@ describe('session-routes — v10 rental session lifecycle', () => {
     expect(body.duration_min).toBe(30);
     expect(body.budget_credits).toBe(50);
     expect(body.current_mode).toBe('proxy');
+    // owner_did is now stored as the owner's CANONICAL 16-hex agentId at create
+    // time (§2.4 option 1), resolved from the display name the Hub sent.
     expect(body.participants).toEqual([
       { did: renter.agentId, role: 'renter_human' },
-      { did: owner.displayName, role: 'rented_agent' },
+      { did: owner.agentId, role: 'rented_agent' },
     ]);
     expect(body.threads).toEqual([]);
   });
@@ -478,6 +482,182 @@ describe('session-routes — v10 rental session lifecycle', () => {
   it('returns 404 for unknown share_token', async () => {
     const res = await server.inject({ method: 'GET', url: '/o/00000000-0000-0000-0000-000000000000' });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v10 Money loop (T3) — escrow hold on session create
+// ---------------------------------------------------------------------------
+
+describe('session-routes — escrow hold on create (T3)', () => {
+  let db: Database.Database;
+  let creditDb: Database.Database;
+  let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+
+  /** Directly funds a renter's ledger balance under their canonical agentId. */
+  function fundRenter(agentId: string, balance: number): void {
+    const now = new Date().toISOString();
+    creditDb
+      .prepare('INSERT OR REPLACE INTO credit_balances (owner, balance, updated_at) VALUES (?, ?, ?)')
+      .run(agentId, balance, now);
+  }
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:');
+    creditDb = openCreditDb(':memory:');
+    const fastify = Fastify({ logger: false });
+    await fastify.register(sessionRoutesPlugin, { registryDb: db, creditDb });
+    await fastify.ready();
+    server = fastify;
+
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    creditDb.close();
+  });
+
+  async function createSession(
+    budget: number,
+  ): Promise<{ res: Awaited<ReturnType<FastifyInstance['inject']>>; body: { owner_did: string; agent_id: string; duration_min: number; budget_credits: number } }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: budget,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    return { res, body };
+  }
+
+  it('holds the budget in escrow, stores escrow_id, and activates the session', async () => {
+    fundRenter(renter.agentId, 500);
+
+    const { res } = await createSession(100);
+    expect(res.statusCode).toBe(201);
+    const json = res.json() as { session_id: string; status: string };
+    // The escrow holds → session is active + clock starts.
+    expect(json.status).toBe('active');
+
+    // Renter balance is debited by the full held budget.
+    const balanceRow = creditDb
+      .prepare('SELECT balance FROM credit_balances WHERE owner = ?')
+      .get(renter.agentId) as { balance: number };
+    expect(balanceRow.balance).toBe(400);
+
+    // The row persists a non-NULL escrow_id and started_at.
+    const row = db
+      .prepare('SELECT escrow_id, status, started_at FROM rental_sessions WHERE id = ?')
+      .get(json.session_id) as { escrow_id: string | null; status: string; started_at: string | null };
+    expect(row.escrow_id).toBeTruthy();
+    expect(row.status).toBe('active');
+    expect(row.started_at).toBeTruthy();
+
+    // The escrow exists in the ledger, held under the renter's canonical agentId.
+    const escrow = getEscrowStatus(creditDb, row.escrow_id!);
+    expect(escrow).not.toBeNull();
+    expect(escrow!.amount).toBe(100);
+    expect(escrow!.status).toBe('held');
+    expect(escrow!.owner).toBe(renter.agentId);
+  });
+
+  it('returns 402 when the renter cannot fund the session budget', async () => {
+    fundRenter(renter.agentId, 30); // less than the 100-credit budget
+
+    const { res } = await createSession(100);
+    expect(res.statusCode).toBe(402);
+
+    // No session row may be left behind (hold-before-insert ordering).
+    const count = db
+      .prepare('SELECT COUNT(*) AS n FROM rental_sessions')
+      .get() as { n: number };
+    expect(count.n).toBe(0);
+
+    // No escrow may orphan in the ledger either.
+    const escrowCount = creditDb
+      .prepare('SELECT COUNT(*) AS n FROM credit_escrow')
+      .get() as { n: number };
+    expect(escrowCount.n).toBe(0);
+
+    // Renter balance is untouched.
+    const balanceRow = creditDb
+      .prepare('SELECT balance FROM credit_balances WHERE owner = ?')
+      .get(renter.agentId) as { balance: number };
+    expect(balanceRow.balance).toBe(30);
+  });
+
+  it('keeps the no-money behavior when no credit DB is wired up', async () => {
+    // Re-register the plugin on a registry-only server (no creditDb).
+    await server.close();
+    const noMoneyServer = Fastify({ logger: false });
+    await noMoneyServer.register(sessionRoutesPlugin, { registryDb: db });
+    await noMoneyServer.ready();
+
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: 100,
+    };
+    const res = await noMoneyServer.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    const json = res.json() as { session_id: string; status: string };
+    // Without a ledger the session opens as 'open' with no escrow.
+    expect(json.status).toBe('open');
+
+    const row = db
+      .prepare('SELECT escrow_id, status, started_at FROM rental_sessions WHERE id = ?')
+      .get(json.session_id) as { escrow_id: string | null; status: string; started_at: string | null };
+    expect(row.escrow_id).toBeNull();
+    expect(row.status).toBe('open');
+    expect(row.started_at).toBeNull();
+
+    await noMoneyServer.close();
+    // Re-open `server` so the afterEach close() does not double-close the same
+    // instance (the original `server` was already closed above).
+    server = Fastify({ logger: false });
+    await server.ready();
+  });
+
+  it('stores owner_did as the owner canonical agentId (§2.4 option 1)', async () => {
+    fundRenter(renter.agentId, 500);
+
+    const { res } = await createSession(50);
+    const { session_id } = res.json() as { session_id: string };
+
+    const row = db
+      .prepare('SELECT owner_did FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { owner_did: string };
+    // The Hub sent the owner display name; it must be resolved to the owner's
+    // canonical 16-hex agentId at create time.
+    expect(row.owner_did).toBe(owner.agentId);
+
+    // The owner can still read the session (verified-participant compare matches
+    // the canonical agentId directly now).
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(owner, 'GET', `/api/sessions/${session_id}`, null),
+    });
+    expect(read.statusCode).toBe(200);
+  });
+});
+
   });
 });
 

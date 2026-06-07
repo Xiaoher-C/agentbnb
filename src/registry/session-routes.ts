@@ -9,7 +9,9 @@ import { join } from 'node:path';
 import { runPendingMigrations } from '../migrations/runner.js';
 import { registryMigrations } from '../migrations/registry-migrations.js';
 import { tryVerifyIdentity } from './identity-auth.js';
-import { lookupAgent } from '../identity/agent-identity.js';
+import { lookupAgent, lookupAgentByOwner, canonicalizeAgentId } from '../identity/agent-identity.js';
+import { holdEscrow, releaseEscrow } from '../credit/escrow.js';
+import { AgentBnBError } from '../types/index.js';
 import type {
   Thread,
   Rating,
@@ -37,6 +39,15 @@ const MAX_PAGE_LIMIT = 200;
 export interface SessionRoutesOptions {
   /** Open registry database — must contain rental_sessions / rental_ratings / rental_threads tables. */
   registryDb: Database.Database;
+  /**
+   * Optional open credit database (escrow ledger). When provided, session
+   * creation holds the renter's budget in escrow before persisting the session
+   * row, and session end settles the spent portion / refunds the remainder
+   * (the rental money loop, rental-build-map §1.3). When absent (tests / legacy
+   * embedding), the routes preserve the prior no-money behavior: sessions are
+   * created with `escrow_id = NULL` and no ledger mutation occurs.
+   */
+  creditDb?: Database.Database;
   /**
    * Optional URL where the relay WebSocket lives. Returned to clients on session
    * creation so they know where to connect for live messages. Default uses the
@@ -394,6 +405,42 @@ function callerIdentityAliases(db: Database.Database, agentId: string): Set<stri
   return aliases;
 }
 
+/**
+ * Resolves the rented agent's owner side to a canonical 16-hex agentId for
+ * storage in `owner_did` (rental-build-map §2.4, option 1 — "store canonical
+ * identity once").
+ *
+ * The Hub sends `owner_did` as the capability-card `owner` string, which may be:
+ *   - a display/owner name (legacy_owner) — resolved via {@link lookupAgentByOwner},
+ *   - an already-canonical 16-hex agentId, or a Hub `agent-<hex>` form — both
+ *     collapsed by {@link canonicalizeAgentId}.
+ *
+ * We try {@link canonicalizeAgentId} first (handles the `agent-` prefix + direct
+ * agentId / legacy_owner lookup), then fall back to {@link lookupAgentByOwner}
+ * for a pure legacy-owner string. If nothing resolves (unregistered owner, e.g.
+ * tests), the raw value is returned unchanged so the legacy
+ * {@link callerIdentityAliases} fallback in {@link requireVerifiedParticipant}
+ * still lets the owner authenticate.
+ *
+ * @param db - Registry database (holds the `agents` table).
+ * @param ownerIdentifier - The owner string supplied at create time.
+ * @returns The canonical 16-hex agentId when resolvable, else the input unchanged.
+ */
+function resolveOwnerCanonicalId(db: Database.Database, ownerIdentifier: string): string {
+  const canonical = canonicalizeAgentId(db, ownerIdentifier);
+  // canonicalizeAgentId returns a resolved agent_id when found; otherwise it
+  // echoes the (prefix-stripped) input. If it did not resolve, try a direct
+  // legacy-owner lookup before giving up.
+  if (/^[a-f0-9]{16}$/.test(canonical) && lookupAgent(db, canonical)) {
+    return canonical;
+  }
+  const byOwner = lookupAgentByOwner(db, ownerIdentifier);
+  if (byOwner) {
+    return byOwner.agent_id;
+  }
+  return canonical;
+}
+
 /** Outcome of resolving a verified participant against a session row. */
 interface VerifiedParticipant {
   /** The full session row. */
@@ -631,7 +678,7 @@ export async function sessionRoutesPlugin(
   fastify: FastifyInstance,
   options: SessionRoutesOptions,
 ): Promise<void> {
-  const { registryDb: db } = options;
+  const { registryDb: db, creditDb } = options;
 
   // Ensure the v10 rental tables exist (idempotent — runner skips already-applied migrations)
   runPendingMigrations(db, registryMigrations);
@@ -682,34 +729,99 @@ export async function sessionRoutesPlugin(
     }
     const renterDid = auth.agentId;
 
+    // Owner-side canonical identity (rental-build-map §2.4, option 1): resolve the
+    // capability-card owner string the Hub sent into the owner's canonical 16-hex
+    // agentId so the verified-participant check can match the authenticating owner
+    // directly. Falls back to the raw value when unresolved (the
+    // `callerIdentityAliases` fallback still covers the owner in that case).
+    const ownerDid = resolveOwnerCanonicalId(db, input.owner_did);
+
     const id = randomUUID();
     const shareToken = randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO rental_sessions
-        (id, renter_did, owner_did, agent_id, card_id, status, escrow_id,
-         duration_min, budget_credits, spent_credits, current_mode,
-         created_at, started_at, ended_at, end_reason, outcome_json, share_token)
-      VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, ?, 0, ?, ?, NULL, NULL, NULL, NULL, ?)
-    `).run(
-      id,
-      renterDid,
-      input.owner_did,
-      input.agent_id,
-      input.card_id ?? null,
-      input.duration_min,
-      input.budget_credits,
-      input.current_mode ?? 'direct',
-      now,
-      shareToken,
-    );
+    // Money loop (rental-build-map §1.3.A): when a credit ledger is wired up, hold
+    // the renter's budget in escrow BEFORE inserting the session row so a held
+    // escrow can never orphan. The escrow holds, THEN we INSERT with a non-NULL
+    // `escrow_id`. When `creditDb` is absent (tests / legacy embedding) we skip the
+    // ledger entirely and preserve the prior no-money behavior.
+    //
+    // CRITICAL — renter credit-owner resolution: the verified caller is a
+    // canonical 16-hex agentId (`auth.agentId`). The credit ledger keys every
+    // account by canonical agent identity — `holdEscrow` internally applies
+    // `canonicalizeCreditOwner`, the same resolution `bootstrapAgent` /
+    // `getBalance` / `/me/transactions` use (see `src/credit/ledger.ts` +
+    // `src/credit/owner-normalization.ts`). Passing the bare verified agentId is
+    // therefore consistent: it resolves to the same ledger key the renter was
+    // funded under. We do NOT pass the `agent-<hex>` Hub form or a display name —
+    // the bare canonical agentId is the convention.
+    let escrowId: string | null = null;
+    if (creditDb) {
+      try {
+        escrowId = holdEscrow(creditDb, renterDid, input.budget_credits, input.agent_id);
+      } catch (err: unknown) {
+        if (err instanceof AgentBnBError && err.code === 'INSUFFICIENT_CREDITS') {
+          return reply.code(402).send({ error: 'Insufficient credits to fund session budget' });
+        }
+        throw err;
+      }
+    }
+
+    // Once the budget is committed (escrow held), the session is `active` and the
+    // clock starts. Without a ledger, sessions still open as `open` so existing
+    // no-money tests/clients keep their semantics.
+    const status: RentalSessionRow['status'] = escrowId ? 'active' : 'open';
+    const startedAt: string | null = escrowId ? now : null;
+
+    // Cross-DB saga (rental-build-map §1.3.A): the escrow lives in `creditDb` and
+    // the session row in `registryDb` — two separate SQLite connections with no
+    // shared transaction. If the INSERT throws (disk full, lock, schema
+    // violation) AFTER the escrow was held, the held credits would orphan with no
+    // session row linking to them — the renter's budget locked forever. Wrap the
+    // INSERT and compensate by releasing the held escrow (full refund) before
+    // re-throwing, so a failed create can never strand renter funds.
+    try {
+      db.prepare(`
+        INSERT INTO rental_sessions
+          (id, renter_did, owner_did, agent_id, card_id, status, escrow_id,
+           duration_min, budget_credits, spent_credits, current_mode,
+           created_at, started_at, ended_at, end_reason, outcome_json, share_token)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, NULL, NULL, ?)
+      `).run(
+        id,
+        renterDid,
+        ownerDid,
+        input.agent_id,
+        input.card_id ?? null,
+        status,
+        escrowId,
+        input.duration_min,
+        input.budget_credits,
+        input.current_mode ?? 'direct',
+        now,
+        startedAt,
+        shareToken,
+      );
+    } catch (err: unknown) {
+      if (creditDb && escrowId) {
+        // Compensating action: refund the held budget. Guarded so a release
+        // failure during cleanup never masks the original INSERT error.
+        try {
+          releaseEscrow(creditDb, escrowId);
+        } catch {
+          // Swallow the compensation failure — the original INSERT error is the
+          // one the caller must see. Manual reconciliation is the fallback for
+          // the rare double-failure.
+        }
+      }
+      throw err;
+    }
 
     return reply.code(201).send({
       session_id: id,
       share_token: shareToken,
       relay_url: options.relayBaseUrl ?? '/ws',
-      status: 'open',
+      status,
     });
   });
 

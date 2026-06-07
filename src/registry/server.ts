@@ -269,7 +269,7 @@ export function createRegistryServer(opts: RegistryServerOptions): RegistryServe
   void api.register(skillRoutesPlugin, { registryDb: db });
 
   // v10 rental session lifecycle (ADR-022 / ADR-023 / ADR-024) — session-routes.ts
-  void api.register(sessionRoutesPlugin, { registryDb: db });
+  void api.register(sessionRoutesPlugin, { registryDb: db, creditDb: opts.creditDb });
 
   }); // end of API routes plugin
 
