@@ -35,12 +35,14 @@ export function attachSessionHandler(opts: {
         case 'session_open': {
           const parsed = SessionOpenMessageSchema.parse(msg);
           // ADR-024 / ADR-023: the Hub sets `session_mode: true` for rental
-          // sessions (useSessionWebSocket.ts), but the Zod schema strips unknown
-          // keys, so read it off the raw payload here and forward it explicitly.
-          // This is the only place the rental signal can reach SessionManager on
-          // the WS path; without it the legacy escrow would double-settle against
-          // the REST rental escrow.
-          const sessionMode = msg.session_mode === true;
+          // sessions (useSessionWebSocket.ts). It now lives on
+          // SessionOpenMessageSchema so it flows by construction; we read the
+          // parsed value first and fall back to the raw payload only as a
+          // belt-and-braces guard. This is the path that carries the rental
+          // signal to SessionManager on the WS side; without it the legacy
+          // escrow would double-settle against the REST rental escrow and
+          // content-bearing failure metadata could be persisted.
+          const sessionMode = parsed.session_mode === true || msg.session_mode === true;
           sessionManager.openSession(parsed, senderKey, { sessionMode });
           return true;
         }

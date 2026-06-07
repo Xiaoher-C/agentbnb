@@ -396,14 +396,20 @@ export class SessionManager {
     session.status = 'settled';
     session.updated_at = new Date().toISOString();
 
-    // Emit session event — session.failed includes last 3 messages for debug context
+    // Emit session event. For legacy capability-call sessions, session.failed
+    // includes the last 3 messages for debug context. For rental (session_mode)
+    // sessions this is FORBIDDEN by ADR-024 Layer 1 — conversation content must
+    // never be persisted server-side (provider_events.metadata is an ungated
+    // durable column read back by owner dashboards). Rental failures therefore
+    // record boundary facts only. This makes the privacy seal intentional rather
+    // than relying on the relay omitting `registryDb` (privacy-softspots §1.2/§3).
     const isFailed = reason === 'error';
     const eventMetadata: Record<string, unknown> = {
       total_messages: session.messages.length,
       reason,
       refunded: session.budget - session.spent,
     };
-    if (isFailed) {
+    if (isFailed && !this.isRentalSession(session)) {
       eventMetadata['last_messages'] = session.messages.slice(-3).map((m) => ({
         sender: m.sender,
         content: m.content.slice(0, 200),

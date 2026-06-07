@@ -326,6 +326,16 @@ export const SessionOpenMessageSchema = z.object({
   pricing_model: SessionPricingModelSchema.default('per_message'),
   initial_message: z.string().min(1),
   ucan_token: z.string().optional(),
+  /**
+   * ADR-024 / ADR-023 — marks a v10 rental session whose money is owned by the
+   * REST lifecycle and whose conversation content MUST NOT be persisted
+   * server-side (no WS escrow, no content-bearing provider_events). The Hub
+   * sets this `true` on the `session_open` payload
+   * (`useSessionWebSocket.ts`). Carrying it on the schema makes the privacy
+   * invariant flow by construction — previously it was stripped by Zod and only
+   * survived via an out-of-band raw-payload read in the relay adapter.
+   */
+  session_mode: z.boolean().optional(),
 });
 
 /** Relay → Requester: Session opened successfully. */

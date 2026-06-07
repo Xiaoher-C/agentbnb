@@ -639,6 +639,26 @@ describe('SessionExecutor', () => {
     // Should not throw
     executor.cleanup('nonexistent');
   });
+
+  it('removes the owner-side session dir (context.md residue) on cleanup (ADR-024)', async () => {
+    // ADR-024 Layer 1: the claude-code engine writes the full transcript to a
+    // plaintext context.md on the owner machine; cleanup must delete it so a
+    // rented-session transcript never lingers on the owner filesystem.
+    const { mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { homedir } = await import('node:os');
+
+    const sessionId = `privacy-cleanup-${crypto.randomUUID()}`;
+    const sessionDir = join(homedir(), '.agentbnb', 'sessions', sessionId);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, 'context.md'), 'SECRET TRANSCRIPT CONTENT');
+    expect(existsSync(sessionDir)).toBe(true);
+
+    const executor = new SessionExecutor();
+    executor.cleanup(sessionId);
+
+    expect(existsSync(sessionDir)).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

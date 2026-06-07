@@ -5,7 +5,8 @@
  * snapshot. Renderer surfaces:
  *   1. Hero — agent + renter avatars, duration, completion status
  *   2. Summary — messages / tasks_done / files / credit_used / credit_refunded
- *   3. Threads — title + status + completion timestamps
+ *   3. Threads — status + completion timestamps (renter free-text title/
+ *      description are REDACTED on this no-auth surface per ADR-024)
  *   4. Rating — stars + comment (renter can submit if missing)
  *   5. Share button — copies the canonical /o/:share_token URL
  *
@@ -32,6 +33,12 @@ import {
 import Avatar, { OWNER_AVATAR_PALETTE, RENTER_AVATAR_PALETTE } from '../components/Avatar.js';
 import { authedFetch, loadSession } from '../lib/authHeaders.js';
 
+/**
+ * A task thread on the outcome page. On the no-auth public surface
+ * (`GET /o/:share_token`) the server REDACTS `title` and `description` to empty
+ * strings per ADR-024 (Gap #2) — only `status` and timestamps are boundary
+ * facts. The full text is served only on the authenticated participant route.
+ */
 interface OutcomeThread {
   id: string;
   session_id: string;
@@ -368,8 +375,14 @@ export default function OutcomePage(): JSX.Element {
           <p className="text-sm text-hub-text-muted">No deliverable threads were opened in this session.</p>
         ) : (
           <ul className="space-y-3">
-            {data.threads.map((t) => {
+            {data.threads.map((t, i) => {
               const done = t.status === 'completed';
+              // ADR-024: the public outcome redacts renter free-text
+              // title/description (server blanks them on /o/:share_token). When
+              // redacted, show a neutral positional label so the deliverable
+              // rhythm (count + status + timing) is still visible without leaking
+              // what the task was about.
+              const label = t.title?.trim() ? t.title : `Task ${i + 1}`;
               return (
                 <li
                   key={t.id}
@@ -384,7 +397,7 @@ export default function OutcomePage(): JSX.Element {
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className={`text-sm font-medium ${done ? 'text-hub-text-secondary' : 'text-hub-text-primary'}`}>
-                      {t.title}
+                      {label}
                     </p>
                     {t.description ? (
                       <p className="mt-1 text-xs text-hub-text-muted">{t.description}</p>
