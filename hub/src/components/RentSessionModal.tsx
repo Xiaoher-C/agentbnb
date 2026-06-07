@@ -10,7 +10,9 @@
  * Balance gate (E4):
  * - Pulls the spendable balance via `useEscrowBalance()` (calls `/me`).
  * - Loading → cost row shows a skeleton, Confirm disabled.
- * - Sufficient → green confirmation with the escrow-hold amount.
+ * - Sufficient → green confirmation: the full amount is held in escrow, the
+ *   renter is charged only for completed tasks, and the unspent remainder is
+ *   refunded when the session ends.
  * - Insufficient → red warning + Topup CTA, Confirm visibly disabled.
  * - 0 balance → empty-pocket state pointing at provider docs.
  * - Defensive: even with a passing client-side gate the backend may still
@@ -52,9 +54,12 @@ const FALLBACK_RATE_PER_MINUTE = 1;
 
 /**
  * Safety buffer applied on top of the literal duration × rate cost. The
- * backend may settle slightly more than the nominal estimate (rounding,
- * rate drift inside a session). Holding 10% extra in escrow keeps the
- * session from dying mid-conversation.
+ * backend holds this whole amount in escrow on create, then charges per
+ * completed task and refunds the unspent remainder when the session ends.
+ * The buffer absorbs per-task charges that overshoot the nominal estimate
+ * (rounding, the 5% network fee on the spent portion) so the session never
+ * dies mid-conversation; if it goes unused it is refunded like any other
+ * held-but-unspent credit.
  */
 export const ESCROW_BUFFER_RATIO = 0.1;
 
@@ -393,8 +398,8 @@ export default function RentSessionModal({
             >
               <CheckCircle2 size={14} className="flex-shrink-0 mt-0.5" />
               <span>
-                Will hold {cost.total} {currency} in escrow. Unused credits are refunded when the
-                session ends.
+                Will hold {cost.total} {currency} in escrow. You're only charged for completed tasks
+                — any unspent credits are refunded automatically when the session ends.
               </span>
             </p>
           )}

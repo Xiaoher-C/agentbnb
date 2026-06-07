@@ -23,7 +23,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { Loader2, LogOut, Users, Wallet } from 'lucide-react';
-import { authedFetch } from '../lib/authHeaders.js';
+import { authedFetch, getHubPrivateKey, loadSession } from '../lib/authHeaders.js';
+import { signPayload } from '../lib/crypto.js';
+import { buildReceiptClaim } from '../lib/receipt.js';
 import { useSessionWebSocket } from '../hooks/useSessionWebSocket.js';
 import SessionMessage from '../components/SessionMessage.js';
 import MessageComposer from '../components/MessageComposer.js';
@@ -59,10 +61,30 @@ interface SessionDTO {
   }[];
 }
 
+/**
+ * Shape of `POST /api/sessions/:id/end`. The `outcome` is the full OutcomePage
+ * snapshot; `escrow_id` and `ended_at` are the two boundary facts the renter
+ * needs to rebuild the receipt claim (they are deliberately absent from the
+ * content-free public OutcomePage, ADR-024).
+ */
 interface EndSessionResponse {
   session_id: string;
-  outcome: { share_token: string };
+  outcome: {
+    summary: {
+      tasks_done: number;
+      credit_used: number;
+      credit_refunded: number;
+      duration_seconds: number;
+    };
+    participants: { did: string; role: string }[];
+    share_token: string;
+  };
+  escrow_id: string;
+  ended_at: string;
 }
+
+/** Default timeout (ms) for the best-effort, non-blocking receipt co-sign. */
+const RECEIPT_SIGN_TIMEOUT_MS = 4000;
 
 /**
  * Read the session metadata once on mount.
@@ -105,6 +127,55 @@ function useSessionMetadata(sessionId: string | undefined): {
   }, [fetchOnce]);
 
   return { data, loading, error, refetch: fetchOnce };
+}
+
+/**
+ * Co-sign the Verified Outcome Receipt for a just-ended session (ADR-024).
+ *
+ * Builds the canonical claim from the `/end` outcome via the shared
+ * `buildReceiptClaim`, signs it with the renter's in-memory Ed25519 key, and
+ * submits `{ renter_signature, renter_public_key }`. The server rebuilds the
+ * SAME claim from persisted facts and verifies the signature, so the claim built
+ * here must be byte-identical — `buildReceiptClaim` + `canonicalJson` guarantee
+ * that.
+ *
+ * This is BEST-EFFORT and MUST NEVER block navigation to the outcome page:
+ *   - no session metadata / no in-memory key → silently skip (page works without
+ *     a receipt; an absent receipt renders an "un-verified" state, not an error).
+ *   - any submit failure → logged, swallowed.
+ *
+ * The public key is the renter's hex-encoded SPKI (`session.publicKeyHex`) — the
+ * exact encoding the server's `deriveAgentId` / `verifyEscrowReceipt` consume.
+ *
+ * @param sessionId - Rental session id (path param).
+ * @param end - The `/end` response carrying the outcome + escrow_id + ended_at.
+ */
+async function coSignReceipt(sessionId: string, end: EndSessionResponse): Promise<void> {
+  const session = loadSession();
+  const privateKey = getHubPrivateKey();
+  if (!session || !privateKey) return; // not signed in / key wiped — skip silently
+
+  const claim = buildReceiptClaim(end.outcome, {
+    sessionId,
+    renterAgentId: session.agentId,
+    escrowId: end.escrow_id,
+    endedAt: end.ended_at,
+  });
+
+  const renterSignature = await signPayload(privateKey, claim);
+
+  const res = await authedFetch(`/api/sessions/${encodeURIComponent(sessionId)}/receipt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      renter_signature: renterSignature,
+      renter_public_key: session.publicKeyHex,
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `Receipt co-sign failed (${res.status})`);
+  }
 }
 
 /**
@@ -196,6 +267,19 @@ export default function SessionRoom(): JSX.Element {
       if (res.ok) {
         const data = await res.json() as EndSessionResponse;
         shareToken = data.outcome?.share_token ?? shareToken;
+
+        // Co-sign the Verified Outcome Receipt (ADR-024) BEFORE navigating, but
+        // never let it block the outcome page: bound the wait and swallow any
+        // failure. The outcome page renders fine without a receipt — it simply
+        // shows the un-verified state.
+        const signed = coSignReceipt(sessionId, data).catch((err: unknown) => {
+          // eslint-disable-next-line no-console
+          console.warn('[session] receipt co-sign failed', err);
+        });
+        const timeout = new Promise<void>((resolve) => {
+          setTimeout(resolve, RECEIPT_SIGN_TIMEOUT_MS);
+        });
+        await Promise.race([signed, timeout]);
       }
       if (shareToken) {
         navigate(`/o/${encodeURIComponent(shareToken)}`);

@@ -23,6 +23,8 @@ import {
   Loader2,
   MessageSquare,
   RefreshCw,
+  ShieldCheck,
+  ShieldQuestion,
   Sparkles,
   Star,
   Wallet,
@@ -49,6 +51,30 @@ interface OutcomeRating {
   created_at: string;
 }
 
+/**
+ * Renter-attested receipt embedded in the outcome (ADR-024). Carries boundary
+ * metadata ONLY — never conversation content. Present once the renter co-signs;
+ * null until then.
+ */
+interface OutcomeReceiptPayload {
+  claim: {
+    session_id: string;
+    share_token: string;
+    renter_agent_id: string;
+    owner_agent_id: string;
+    escrow_id: string;
+    credit_settled: number;
+    credit_refunded: number;
+    network_fee: number;
+    tasks_done: number;
+    duration_seconds: number;
+    ended_at: string;
+  };
+  renter_public_key: string;
+  renter_signature: string;
+  signed_at: string;
+}
+
 interface OutcomePayload {
   generated_at: string;
   summary: {
@@ -62,6 +88,7 @@ interface OutcomePayload {
   threads: OutcomeThread[];
   participants: { did: string; role: string }[];
   rating: OutcomeRating | null;
+  receipt: OutcomeReceiptPayload | null;
   share_token: string;
 }
 
@@ -321,13 +348,18 @@ export default function OutcomePage(): JSX.Element {
           label="Credits used"
           value={data.summary.credit_used.toString()}
           tone="accent"
+          hint="Charged for completed tasks, including the network fee on the spent portion."
         />
         <SummaryCard
           icon={<RefreshCw size={14} />}
           label="Refunded"
           value={data.summary.credit_refunded.toString()}
+          hint="Held in escrow but never spent — returned to the renter when the session ended."
         />
       </section>
+
+      {/* Renter attestation — distinct from platform-asserted figures above */}
+      <VerifiedReceiptBadge receipt={data.receipt} />
 
       {/* Threads */}
       <section className="rounded-card border border-hub-border-default bg-hub-surface-0 p-4">
@@ -405,19 +437,106 @@ interface SummaryCardProps {
   label: string;
   value: string;
   tone?: 'default' | 'accent';
+  /** Optional native tooltip clarifying what the figure represents. */
+  hint?: string;
 }
 
-function SummaryCard({ icon, label, value, tone = 'default' }: SummaryCardProps): JSX.Element {
+function SummaryCard({ icon, label, value, tone = 'default', hint }: SummaryCardProps): JSX.Element {
   const toneCls = tone === 'accent'
     ? 'border-emerald-500/30 bg-emerald-500/[0.06]'
     : 'border-hub-border-default bg-hub-surface-0';
   return (
-    <div className={`rounded-card border ${toneCls} px-4 py-3`}>
+    <div className={`rounded-card border ${toneCls} px-4 py-3`} title={hint}>
       <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-hub-text-muted">
         {icon}
         {label}
       </div>
       <p className="mt-1 text-2xl font-semibold text-hub-text-primary tabular-nums">{value}</p>
+    </div>
+  );
+}
+
+interface VerifiedReceiptBadgeProps {
+  receipt: OutcomeReceiptPayload | null;
+}
+
+/**
+ * "Verified by renter" attestation.
+ *
+ * When the renter has co-signed the boundary facts (`receipt` present) this
+ * renders a tamper-evident panel — emerald shield, the renter's short agent id,
+ * the sign timestamp, and the *attested* settled/refunded figures. It is
+ * deliberately styled apart from the gray platform-asserted summary cards above
+ * so a reader can tell platform-reported numbers from renter-cryptographically-
+ * attested ones (ADR-024: boundary metadata only, never content).
+ *
+ * When absent, it degrades to a subtle un-verified note — NOT an error — because
+ * a receipt is optional and may simply not have been co-signed yet.
+ */
+function VerifiedReceiptBadge({ receipt }: VerifiedReceiptBadgeProps): JSX.Element {
+  if (!receipt) {
+    return (
+      <section
+        className="flex items-center gap-2.5 rounded-card border border-dashed border-hub-border-default bg-white/[0.015] px-4 py-3 text-xs text-hub-text-muted"
+        aria-label="Receipt not yet co-signed"
+      >
+        <ShieldQuestion size={15} className="shrink-0 text-hub-text-tertiary" aria-hidden="true" />
+        <span>
+          Not yet co-signed by the renter. The figures above are platform-reported.
+        </span>
+      </section>
+    );
+  }
+
+  const { claim } = receipt;
+  return (
+    <section
+      className="group rounded-card border border-emerald-500/40 bg-gradient-to-br from-emerald-500/[0.10] to-emerald-500/[0.02] p-4 transition-colors hover:border-emerald-400/60"
+      aria-label="Verified by renter"
+    >
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
+          <ShieldCheck size={14} className="transition-transform group-hover:scale-110" aria-hidden="true" />
+          Verified by renter
+        </span>
+        <span
+          className="rounded font-mono text-[11px] text-emerald-200/90 outline-none transition-colors hover:text-emerald-100 focus-visible:ring-2 focus-visible:ring-emerald-400/60"
+          tabIndex={0}
+          title={`Renter agent ${claim.renter_agent_id}`}
+        >
+          {shortDid(claim.renter_agent_id)}
+        </span>
+        <span className="text-[11px] text-emerald-200/60">
+          Signed {fmtDateTime(receipt.signed_at)}
+        </span>
+      </div>
+
+      {/* Renter-attested money figures — the cryptographically signed truth. */}
+      <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+        <AttestedFigure label="Settled to provider" value={claim.credit_settled} />
+        <AttestedFigure label="Refunded to renter" value={claim.credit_refunded} />
+        <AttestedFigure label="Network fee" value={claim.network_fee} />
+      </dl>
+
+      <p className="mt-3 text-[11px] leading-relaxed text-emerald-200/55">
+        These figures are signed by the renter, not just reported by the platform.
+        The signature covers boundary facts only — never the conversation.
+      </p>
+    </section>
+  );
+}
+
+interface AttestedFigureProps {
+  label: string;
+  value: number;
+}
+
+/** A single renter-attested credit figure inside the verified-receipt panel. */
+function AttestedFigure({ label, value }: AttestedFigureProps): JSX.Element {
+  return (
+    <div>
+      <dt className="text-[11px] uppercase tracking-wider text-emerald-200/55">{label}</dt>
+      <dd className="mt-0.5 text-lg font-semibold tabular-nums text-emerald-100">{value} cr</dd>
     </div>
   );
 }
