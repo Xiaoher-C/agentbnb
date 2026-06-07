@@ -100,6 +100,22 @@ function sortForCanonicalJson(value: unknown): unknown {
 }
 
 /**
+ * Test-only accessor for the module-private canonical JSON serializer.
+ *
+ * Exposes the exact serialization used by {@link signEscrowReceipt} and
+ * {@link verifyEscrowReceipt} so the cross-implementation lock test
+ * (canonical-cross-impl.test.ts) can assert byte-for-byte parity with the
+ * browser canonicalizer (hub/src/lib/crypto.ts). Not part of the public signing
+ * API — do not use in production code; call sign/verify instead.
+ *
+ * @param data - Any JSON-serializable value to canonicalize.
+ * @returns The canonical (sorted-key) JSON string.
+ */
+export function canonicalJsonForTest(data: unknown): string {
+  return canonicalJson(data as Record<string, unknown>);
+}
+
+/**
  * Signs escrow receipt data with an Ed25519 private key.
  * Data is serialized to canonical JSON (sorted keys) before signing.
  *
