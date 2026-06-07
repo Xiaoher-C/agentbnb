@@ -1,4 +1,13 @@
-# Issue Reply Drafts — DRAFTS, NOT SENT. Founder review required.
+# Issue Reply Drafts — ✅ SENT 2026-06-07 (founder-approved, posted via gh)
+
+> - #93: https://github.com/Xiaoher-C/agentbnb/issues/93#issuecomment-4642968531
+>   (sent with one wording adjustment: "fix written and tested... will reference
+>   this issue when it's pushed up" — the branch was still local at send time)
+> - #31: https://github.com/Xiaoher-C/agentbnb/issues/31#issuecomment-4642969806 (as drafted)
+> - #2: https://github.com/Xiaoher-C/agentbnb/issues/2#issuecomment-4642970344 (as drafted)
+>
+> Founder decision 1 (reply within 7 days) satisfied same-day. The §3
+> founder-falsifiability clause is GO on the follow-through axis.
 
 > Three copy-paste-ready replies for the Tier 0 warm-lead work order
 > (REPOSITION-DECISION.md §4 Tier 0, items 1–3).
