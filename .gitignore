@@ -32,3 +32,6 @@ scripts/keyword-scraper.py
 expense_tracker.py
 web_summarizer.py
 AUDIT_REPORT.md
+
+# Temp dev daemons / scratch files
+.tmp-*
