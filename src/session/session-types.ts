@@ -27,6 +27,17 @@ export interface SessionConfig {
     per_message_base_rate: number;
     per_minute_base_rate: number;
     per_session_flat_rate: number;
+    /**
+     * Credits charged each time a task thread is marked complete in a rental
+     * session (rental-build-map §1.3.B, "per-thread-completion charge" MVP).
+     *
+     * "Tasks done" is the unit of spend for the rental money loop — it aligns
+     * with the Outcome Page's `tasks_done` figure and the rental pitch ("rent
+     * a mature agent to get tasks done"). The REST `/end` handler settles the
+     * accumulated `spent_credits` to the provider via `settleEscrowPartial`,
+     * refunding the unspent remainder to the renter.
+     */
+    per_task_base_rate: number;
     max_messages_per_session: number;
     max_minutes_per_session: number;
   };
@@ -54,6 +65,7 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
     per_message_base_rate: 2,
     per_minute_base_rate: 1,
     per_session_flat_rate: 10,
+    per_task_base_rate: 10,
     max_messages_per_session: 50,
     max_minutes_per_session: 30,
   },
