@@ -62,8 +62,23 @@ export class SessionManager {
 
   /**
    * Open a new session between requester and provider.
+   *
+   * @param msg - Validated session-open relay message.
+   * @param requesterKey - Connection key of the requester.
+   * @param opts - Optional flags. `sessionMode: true` marks a v10 rental session
+   *   (ADR-023/ADR-024) whose money is owned exclusively by the REST lifecycle.
+   *   For rental sessions this method holds NO legacy WS escrow — the REST
+   *   `POST /api/sessions` path is the single owner of the renter's budget — so
+   *   the WS path can never double-settle (see {@link endSessionInternal}). The
+   *   flag arrives outside the Zod-parsed `msg` because the relay schema strips
+   *   unknown keys; the relay adapter reads it from the raw payload and forwards
+   *   it here explicitly.
    */
-  openSession(msg: SessionOpenMessage, requesterKey: string): Session {
+  openSession(
+    msg: SessionOpenMessage,
+    requesterKey: string,
+    opts?: { sessionMode?: boolean },
+  ): Session {
     // Check concurrent session limit
     const requesterSessions = this.agentSessions.get(requesterKey);
     if (requesterSessions && requesterSessions.size >= this.config.abuse.max_concurrent_sessions_per_agent) {
@@ -76,8 +91,16 @@ export class SessionManager {
       throw new Error('Max concurrent sessions reached');
     }
 
-    // Hold escrow for full budget
-    const escrowId = this.escrow.holdBudget(msg.requester_id, msg.budget, msg.card_id);
+    const isRental = opts?.sessionMode === true;
+
+    // Hold escrow for the full budget — but ONLY for legacy capability-call
+    // sessions. Rental (session_mode) sessions: the REST lifecycle holds the
+    // escrow, so the WS path must not open a second one (would double-settle).
+    // Leaving escrow_id empty makes every downstream escrow op a no-op for
+    // rentals (see deductMessage guards + endSessionInternal gate).
+    const escrowId = isRental
+      ? ''
+      : this.escrow.holdBudget(msg.requester_id, msg.budget, msg.card_id);
 
     const now = new Date().toISOString();
     const session: Session = {
@@ -94,6 +117,8 @@ export class SessionManager {
       messages: [],
       created_at: now,
       updated_at: now,
+      // Privacy / money invariant: rental sessions never touch the WS ledger.
+      ...(isRental ? { isolated_memory: true as const } : {}),
     };
 
     this.sessions.set(session.id, session);
@@ -121,8 +146,10 @@ export class SessionManager {
       content: msg.initial_message,
     });
 
-    // For per_session pricing, charge the flat rate immediately
-    if (session.pricing_model === 'per_session') {
+    // For per_session pricing, charge the flat rate immediately — legacy path
+    // only. Rental sessions never debit the WS ledger (REST owns the money), so
+    // skip the deduction; `session.spent` stays 0 on the WS path for rentals.
+    if (session.pricing_model === 'per_session' && !this.isRentalSession(session)) {
       const cost = this.config.pricing.per_session_flat_rate;
       this.escrow.deductMessage(escrowId, cost);
       session.spent = cost;
@@ -177,8 +204,14 @@ export class SessionManager {
       return;
     }
 
-    // Per-message cost (charged on provider reply)
-    if (session.pricing_model === 'per_message' && msg.sender === 'provider') {
+    // Per-message cost (charged on provider reply) — legacy path only.
+    // Rental sessions are metered + settled by the REST lifecycle, never by the
+    // WS ledger, so skip the deduction entirely for them.
+    if (
+      session.pricing_model === 'per_message' &&
+      msg.sender === 'provider' &&
+      !this.isRentalSession(session)
+    ) {
       const rate = this.config.pricing.per_message_base_rate;
       const { remaining } = this.escrow.deductMessage(session.escrow_id, rate);
       session.spent += rate;
@@ -312,6 +345,20 @@ export class SessionManager {
   // Internal helpers
   // -------------------------------------------------------------------------
 
+  /**
+   * Whether a session is a v10 rental session whose money is owned by the REST
+   * lifecycle and must never touch the legacy WS ledger.
+   *
+   * A rental session is flagged at open time via `isolated_memory: true`
+   * (ADR-024 privacy invariant) and, by construction, holds no WS escrow
+   * (`escrow_id === ''`). Either signal alone is sufficient — the empty escrow
+   * is a defensive belt-and-braces guard so a rental session can never be
+   * settled even if the flag were lost.
+   */
+  private isRentalSession(session: Session): boolean {
+    return session.isolated_memory === true || session.escrow_id === '';
+  }
+
   private endSessionInternal(session: Session, reason: SessionEndReason): void {
     session.status = 'closing';
     session.end_reason = reason;
@@ -320,11 +367,20 @@ export class SessionManager {
     // Clear timers
     this.clearTimers(session.id);
 
-    // Settle credits
-    if (session.spent > 0) {
-      this.escrow.settle(session.escrow_id, session.provider_id);
-    } else {
-      this.escrow.refund(session.escrow_id);
+    // Settle credits — legacy capability-call path ONLY.
+    //
+    // The REST rental lifecycle (POST /api/sessions[/:id/end]) is the single
+    // owner of a rental session's money (ADR-023). SessionRoom.endSessionAndNavigate
+    // fires BOTH ws.endSession() and POST /end; if the WS path settled here too,
+    // a rental session would be settled twice. Rental (session_mode) sessions
+    // therefore never hold a WS escrow (escrow_id === '') and never settle/refund
+    // on this path — they are inert against the ledger here by construction.
+    if (!this.isRentalSession(session)) {
+      if (session.spent > 0) {
+        this.escrow.settle(session.escrow_id, session.provider_id);
+      } else {
+        this.escrow.refund(session.escrow_id);
+      }
     }
 
     const durationMs = Date.now() - new Date(session.created_at).getTime();

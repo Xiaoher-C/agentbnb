@@ -27,6 +27,17 @@ export interface SessionConfig {
     per_message_base_rate: number;
     per_minute_base_rate: number;
     per_session_flat_rate: number;
+    /**
+     * Credits charged each time a task thread is marked complete in a rental
+     * session (rental-build-map §1.3.B, "per-thread-completion charge" MVP).
+     *
+     * "Tasks done" is the unit of spend for the rental money loop — it aligns
+     * with the Outcome Page's `tasks_done` figure and the rental pitch ("rent
+     * a mature agent to get tasks done"). The REST `/end` handler settles the
+     * accumulated `spent_credits` to the provider via `settleEscrowPartial`,
+     * refunding the unspent remainder to the renter.
+     */
+    per_task_base_rate: number;
     max_messages_per_session: number;
     max_minutes_per_session: number;
   };
@@ -54,6 +65,7 @@ export const DEFAULT_SESSION_CONFIG: SessionConfig = {
     per_message_base_rate: 2,
     per_minute_base_rate: 1,
     per_session_flat_rate: 10,
+    per_task_base_rate: 10,
     max_messages_per_session: 50,
     max_minutes_per_session: 30,
   },
@@ -163,6 +175,39 @@ export interface Rating {
   created_at: string;
 }
 
+/**
+ * Renter-attested receipt co-signing the boundary metadata of a finished
+ * session — payment made, threads completed, escrow settled.
+ *
+ * ADR-024 boundary-facts-only constraint: the `claim` carries metadata ONLY
+ * (session identifiers, settled/refunded credit figures, network fee, task
+ * count, duration, end time). It MUST NEVER contain conversation content,
+ * thread descriptions, file contents, or any RENTAL.md / persona detail. The
+ * receipt converts the Outcome Page from "platform-asserted" to
+ * "renter-attested" while honouring the privacy boundary.
+ */
+export interface OutcomeReceipt {
+  /** What is being attested — boundary facts ONLY (ADR-024). */
+  claim: {
+    session_id: string;
+    share_token: string;
+    renter_agent_id: string; // canonical 16-hex
+    owner_agent_id: string; // canonical 16-hex
+    escrow_id: string;
+    credit_settled: number; // to provider, net (from settleEscrowPartial)
+    credit_refunded: number; // to renter
+    network_fee: number;
+    tasks_done: number;
+    duration_seconds: number;
+    ended_at: string; // ISO 8601
+  };
+  /** Renter's Ed25519 public key (hex SPKI), for offline verification. */
+  renter_public_key: string;
+  /** base64url Ed25519 signature over canonicalJson(claim). */
+  renter_signature: string;
+  signed_at: string;
+}
+
 /** Outcome page generated when a session ends — public via share_token. */
 export interface OutcomePage {
   generated_at: string;
@@ -177,6 +222,12 @@ export interface OutcomePage {
   threads: Thread[];
   participants: Participant[];
   rating: Rating | null;
+  /**
+   * Renter-attested receipt, when the renter has co-signed the boundary facts.
+   * Null until the renter signs (see POST /api/sessions/:id/receipt). Carries
+   * boundary metadata only — never conversation content (ADR-024).
+   */
+  receipt: OutcomeReceipt | null;
   share_token: string; // GET /o/:share_token public read (no auth)
 }
 

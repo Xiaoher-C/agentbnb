@@ -9,11 +9,18 @@ import { join } from 'node:path';
 import { runPendingMigrations } from '../migrations/runner.js';
 import { registryMigrations } from '../migrations/registry-migrations.js';
 import { tryVerifyIdentity } from './identity-auth.js';
-import { lookupAgent } from '../identity/agent-identity.js';
+import { lookupAgent, lookupAgentByOwner, canonicalizeAgentId } from '../identity/agent-identity.js';
+import { deriveAgentId } from '../identity/identity.js';
+import { holdEscrow, settleEscrowPartial, releaseEscrow, NETWORK_FEE_RATE } from '../credit/escrow.js';
+import type { PartialSettleResult } from '../credit/escrow.js';
+import { verifyEscrowReceipt } from '../credit/signing.js';
+import { AgentBnBError } from '../types/index.js';
+import { loadSessionConfig } from '../session/session-types.js';
 import type {
   Thread,
   Rating,
   OutcomePage,
+  OutcomeReceipt,
   Participant,
   SessionMode,
   FileRef,
@@ -32,11 +39,29 @@ const DEFAULT_PAGE_LIMIT = 50;
 const MAX_PAGE_LIMIT = 200;
 
 /**
+ * Credits charged per completed task thread (rental-build-map §1.3.B). Loaded
+ * once from the session config so the rate is config-driven; "tasks done" is
+ * the unit of spend for the rental money loop. The per-thread-complete handler
+ * increments `rental_sessions.spent_credits` by this amount (clamped to the
+ * session budget) and the `/end` handler settles the accumulated spend.
+ */
+const PER_TASK_RATE = loadSessionConfig().pricing.per_task_base_rate;
+
+/**
  * Options for the v10 rental session REST routes plugin.
  */
 export interface SessionRoutesOptions {
   /** Open registry database — must contain rental_sessions / rental_ratings / rental_threads tables. */
   registryDb: Database.Database;
+  /**
+   * Optional open credit database (escrow ledger). When provided, session
+   * creation holds the renter's budget in escrow before persisting the session
+   * row, and session end settles the spent portion / refunds the remainder
+   * (the rental money loop, rental-build-map §1.3). When absent (tests / legacy
+   * embedding), the routes preserve the prior no-money behavior: sessions are
+   * created with `escrow_id = NULL` and no ledger mutation occurs.
+   */
+  creditDb?: Database.Database;
   /**
    * Optional URL where the relay WebSocket lives. Returned to clients on session
    * creation so they know where to connect for live messages. Default uses the
@@ -66,6 +91,11 @@ interface RentalSessionRow {
   ended_at: string | null;
   end_reason: string | null;
   outcome_json: string | null;
+  /**
+   * Renter-attested Verified Outcome Receipt (ADR-024 boundary-facts-only),
+   * serialized as JSON. Null until the renter co-signs the settled facts.
+   */
+  receipt_json: string | null;
   share_token: string | null;
 }
 
@@ -248,13 +278,39 @@ function loadRating(db: Database.Database, sessionId: string): Rating | null {
 }
 
 /**
+ * The real money movement of a finished session, as returned by
+ * {@link settleEscrowPartial}. Passed into {@link buildOutcome} so the public
+ * Outcome Page reports the *actual* settled/refunded figures rather than naive
+ * arithmetic on a column (rental-build-map §1.3.D).
+ */
+interface SettleSummary {
+  /** Net credits paid to the provider (the spent portion minus network fee). */
+  credit_used: number;
+  /** Credits refunded to the renter (held budget minus spent portion). */
+  credit_refunded: number;
+}
+
+/**
  * Build an OutcomePage snapshot from current DB state.
  *
  * Used by both `POST /api/sessions/:id/end` (to persist outcome_json) and
  * `GET /o/:share_token` (to render public outcome). Pure function over DB
  * state, no side effects.
+ *
+ * @param db - Registry database.
+ * @param session - The (possibly in-memory, ended) session row.
+ * @param settleSummary - Optional real settle result. When the `/end` handler
+ *   has settled escrow via {@link settleEscrowPartial}, it passes the actual
+ *   `{ credit_used, credit_refunded }` so the outcome reports the true split
+ *   instead of computing `budget - spent` on a column. When omitted (no money
+ *   wired, or a pre-settle/in-progress build), the figures fall back to the
+ *   persisted `spent_credits` and `budget - spent`.
  */
-function buildOutcome(db: Database.Database, session: RentalSessionRow): OutcomePage {
+function buildOutcome(
+  db: Database.Database,
+  session: RentalSessionRow,
+  settleSummary?: SettleSummary,
+): OutcomePage {
   const threads = loadThreads(db, session.id);
   const rating = loadRating(db, session.id);
 
@@ -262,14 +318,21 @@ function buildOutcome(db: Database.Database, session: RentalSessionRow): Outcome
   const endMs = session.ended_at ? Date.parse(session.ended_at) : Date.now();
   const durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
 
+  // Truthfulness (rental-build-map §1.3.D): prefer the REAL ledger movement
+  // returned by settleEscrowPartial. Without a settle result, fall back to the
+  // persisted `spent_credits` (the unit recorded on thread completion).
+  const creditUsed = settleSummary?.credit_used ?? session.spent_credits;
+  const creditRefunded =
+    settleSummary?.credit_refunded ?? Math.max(0, session.budget_credits - session.spent_credits);
+
   return {
     generated_at: new Date().toISOString(),
     summary: {
       messages: 0, // populated when message persistence lands (Phase 2)
       tasks_done: threads.filter(t => t.status === 'completed').length,
       files: 0, // populated when file upload lands (Phase 2)
-      credit_used: session.spent_credits,
-      credit_refunded: Math.max(0, session.budget_credits - session.spent_credits),
+      credit_used: creditUsed,
+      credit_refunded: creditRefunded,
       duration_seconds: durationSeconds,
     },
     threads,
@@ -278,7 +341,96 @@ function buildOutcome(db: Database.Database, session: RentalSessionRow): Outcome
       { did: session.owner_did, role: 'rented_agent' },
     ],
     rating,
+    receipt: loadReceipt(session),
     share_token: session.share_token ?? '',
+  };
+}
+
+/**
+ * Parse the renter-attested Verified Outcome Receipt persisted on the session
+ * row, if present. Returns null when the renter has not co-signed yet.
+ *
+ * The receipt carries boundary metadata ONLY (ADR-024); this loader does no
+ * verification and never exposes conversation content — it only deserializes
+ * the already-validated, stored receipt for read paths.
+ *
+ * @param session - The rental session row.
+ * @returns The stored OutcomeReceipt, or null when absent or unparseable.
+ */
+function loadReceipt(session: RentalSessionRow): OutcomeReceipt | null {
+  if (!session.receipt_json) return null;
+  try {
+    return JSON.parse(session.receipt_json) as OutcomeReceipt;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rebuilds the canonical Verified Outcome Receipt `claim` SERVER-SIDE from the
+ * persisted session row (rental-build-map §3.5).
+ *
+ * The renter only submits `renter_signature` + `renter_public_key`; the claim
+ * itself is NEVER trusted from the request body. This reconstruction is the
+ * single authority for what the renter is attesting, and it MUST be
+ * byte-identical to the claim the Hub canonicalizes and signs (T9,
+ * `hub/src/lib/receipt.ts`) — otherwise `verifyEscrowReceipt` silently returns
+ * false. The cross-impl canonical-JSON lock test
+ * (`src/credit/canonical-cross-impl.test.ts`) guards the serializer parity; this
+ * function guards the *value* parity.
+ *
+ * Money-figure derivation (must match settleEscrowPartial and be reproducible by
+ * the Hub from the OutcomePage summary alone):
+ *   - `spent = min(spent_credits, budget_credits)` — the clamp settleEscrowPartial
+ *     applies. Equals `OutcomePage.summary.credit_used` (the end handler sets
+ *     `credit_used = result.settled + result.fee = spent`).
+ *   - `network_fee = floor(spent * NETWORK_FEE_RATE)` — fee on the spent portion.
+ *   - `credit_settled = spent - network_fee` — net to provider.
+ *   - `credit_refunded = budget_credits - spent` — back to renter.
+ *
+ * ADR-024: the claim carries boundary metadata ONLY — session identifiers,
+ * credit figures, task count, duration, end time. It MUST NEVER contain
+ * conversation content, thread descriptions, file contents, or persona detail.
+ *
+ * @param db - Registry database (for thread / duration lookups).
+ * @param session - The persisted (ended) rental session row.
+ * @param renterAgentId - The verified, signature-derived renter agentId — bound
+ *   into the claim as `renter_agent_id`.
+ * @returns The canonical claim object the renter's signature must cover.
+ */
+function buildReceiptClaim(
+  db: Database.Database,
+  session: RentalSessionRow,
+  renterAgentId: string,
+): OutcomeReceipt['claim'] {
+  const threads = loadThreads(db, session.id);
+  const tasksDone = threads.filter(t => t.status === 'completed').length;
+
+  const startMs = session.started_at
+    ? Date.parse(session.started_at)
+    : Date.parse(session.created_at);
+  const endMs = session.ended_at ? Date.parse(session.ended_at) : Date.now();
+  const durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
+
+  // Money figures: derive from the clamped persisted spend, mirroring
+  // settleEscrowPartial exactly so the renter attests the true ledger movement.
+  const spent = Math.max(0, Math.min(session.spent_credits, session.budget_credits));
+  const networkFee = Math.floor(spent * NETWORK_FEE_RATE);
+  const creditSettled = spent - networkFee;
+  const creditRefunded = session.budget_credits - spent;
+
+  return {
+    session_id: session.id,
+    share_token: session.share_token ?? '',
+    renter_agent_id: renterAgentId,
+    owner_agent_id: session.owner_did,
+    escrow_id: session.escrow_id ?? '',
+    credit_settled: creditSettled,
+    credit_refunded: creditRefunded,
+    network_fee: networkFee,
+    tasks_done: tasksDone,
+    duration_seconds: durationSeconds,
+    ended_at: session.ended_at ?? '',
   };
 }
 
@@ -392,6 +544,42 @@ function callerIdentityAliases(db: Database.Database, agentId: string): Set<stri
   }
 
   return aliases;
+}
+
+/**
+ * Resolves the rented agent's owner side to a canonical 16-hex agentId for
+ * storage in `owner_did` (rental-build-map §2.4, option 1 — "store canonical
+ * identity once").
+ *
+ * The Hub sends `owner_did` as the capability-card `owner` string, which may be:
+ *   - a display/owner name (legacy_owner) — resolved via {@link lookupAgentByOwner},
+ *   - an already-canonical 16-hex agentId, or a Hub `agent-<hex>` form — both
+ *     collapsed by {@link canonicalizeAgentId}.
+ *
+ * We try {@link canonicalizeAgentId} first (handles the `agent-` prefix + direct
+ * agentId / legacy_owner lookup), then fall back to {@link lookupAgentByOwner}
+ * for a pure legacy-owner string. If nothing resolves (unregistered owner, e.g.
+ * tests), the raw value is returned unchanged so the legacy
+ * {@link callerIdentityAliases} fallback in {@link requireVerifiedParticipant}
+ * still lets the owner authenticate.
+ *
+ * @param db - Registry database (holds the `agents` table).
+ * @param ownerIdentifier - The owner string supplied at create time.
+ * @returns The canonical 16-hex agentId when resolvable, else the input unchanged.
+ */
+function resolveOwnerCanonicalId(db: Database.Database, ownerIdentifier: string): string {
+  const canonical = canonicalizeAgentId(db, ownerIdentifier);
+  // canonicalizeAgentId returns a resolved agent_id when found; otherwise it
+  // echoes the (prefix-stripped) input. If it did not resolve, try a direct
+  // legacy-owner lookup before giving up.
+  if (/^[a-f0-9]{16}$/.test(canonical) && lookupAgent(db, canonical)) {
+    return canonical;
+  }
+  const byOwner = lookupAgentByOwner(db, ownerIdentifier);
+  if (byOwner) {
+    return byOwner.agent_id;
+  }
+  return canonical;
 }
 
 /** Outcome of resolving a verified participant against a session row. */
@@ -610,6 +798,7 @@ function rowToListRow(
  *   POST   /api/sessions/:id/end                    — terminate + build outcome
  *   GET    /api/sessions/:id/outcome                — outcome snapshot (auth required)
  *   POST   /api/sessions/:id/rating                 — submit renter rating
+ *   POST   /api/sessions/:id/receipt                — renter co-signs the outcome receipt (renter only)
  *   POST   /api/sessions/:id/threads                — open a task thread
  *   POST   /api/sessions/:id/threads/:tid/complete  — mark thread complete
  *   GET    /api/sessions/:id/messages               — paginated message read (participant only)
@@ -631,7 +820,7 @@ export async function sessionRoutesPlugin(
   fastify: FastifyInstance,
   options: SessionRoutesOptions,
 ): Promise<void> {
-  const { registryDb: db } = options;
+  const { registryDb: db, creditDb } = options;
 
   // Ensure the v10 rental tables exist (idempotent — runner skips already-applied migrations)
   runPendingMigrations(db, registryMigrations);
@@ -682,34 +871,99 @@ export async function sessionRoutesPlugin(
     }
     const renterDid = auth.agentId;
 
+    // Owner-side canonical identity (rental-build-map §2.4, option 1): resolve the
+    // capability-card owner string the Hub sent into the owner's canonical 16-hex
+    // agentId so the verified-participant check can match the authenticating owner
+    // directly. Falls back to the raw value when unresolved (the
+    // `callerIdentityAliases` fallback still covers the owner in that case).
+    const ownerDid = resolveOwnerCanonicalId(db, input.owner_did);
+
     const id = randomUUID();
     const shareToken = randomUUID();
     const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO rental_sessions
-        (id, renter_did, owner_did, agent_id, card_id, status, escrow_id,
-         duration_min, budget_credits, spent_credits, current_mode,
-         created_at, started_at, ended_at, end_reason, outcome_json, share_token)
-      VALUES (?, ?, ?, ?, ?, 'open', NULL, ?, ?, 0, ?, ?, NULL, NULL, NULL, NULL, ?)
-    `).run(
-      id,
-      renterDid,
-      input.owner_did,
-      input.agent_id,
-      input.card_id ?? null,
-      input.duration_min,
-      input.budget_credits,
-      input.current_mode ?? 'direct',
-      now,
-      shareToken,
-    );
+    // Money loop (rental-build-map §1.3.A): when a credit ledger is wired up, hold
+    // the renter's budget in escrow BEFORE inserting the session row so a held
+    // escrow can never orphan. The escrow holds, THEN we INSERT with a non-NULL
+    // `escrow_id`. When `creditDb` is absent (tests / legacy embedding) we skip the
+    // ledger entirely and preserve the prior no-money behavior.
+    //
+    // CRITICAL — renter credit-owner resolution: the verified caller is a
+    // canonical 16-hex agentId (`auth.agentId`). The credit ledger keys every
+    // account by canonical agent identity — `holdEscrow` internally applies
+    // `canonicalizeCreditOwner`, the same resolution `bootstrapAgent` /
+    // `getBalance` / `/me/transactions` use (see `src/credit/ledger.ts` +
+    // `src/credit/owner-normalization.ts`). Passing the bare verified agentId is
+    // therefore consistent: it resolves to the same ledger key the renter was
+    // funded under. We do NOT pass the `agent-<hex>` Hub form or a display name —
+    // the bare canonical agentId is the convention.
+    let escrowId: string | null = null;
+    if (creditDb) {
+      try {
+        escrowId = holdEscrow(creditDb, renterDid, input.budget_credits, input.agent_id);
+      } catch (err: unknown) {
+        if (err instanceof AgentBnBError && err.code === 'INSUFFICIENT_CREDITS') {
+          return reply.code(402).send({ error: 'Insufficient credits to fund session budget' });
+        }
+        throw err;
+      }
+    }
+
+    // Once the budget is committed (escrow held), the session is `active` and the
+    // clock starts. Without a ledger, sessions still open as `open` so existing
+    // no-money tests/clients keep their semantics.
+    const status: RentalSessionRow['status'] = escrowId ? 'active' : 'open';
+    const startedAt: string | null = escrowId ? now : null;
+
+    // Cross-DB saga (rental-build-map §1.3.A): the escrow lives in `creditDb` and
+    // the session row in `registryDb` — two separate SQLite connections with no
+    // shared transaction. If the INSERT throws (disk full, lock, schema
+    // violation) AFTER the escrow was held, the held credits would orphan with no
+    // session row linking to them — the renter's budget locked forever. Wrap the
+    // INSERT and compensate by releasing the held escrow (full refund) before
+    // re-throwing, so a failed create can never strand renter funds.
+    try {
+      db.prepare(`
+        INSERT INTO rental_sessions
+          (id, renter_did, owner_did, agent_id, card_id, status, escrow_id,
+           duration_min, budget_credits, spent_credits, current_mode,
+           created_at, started_at, ended_at, end_reason, outcome_json, share_token)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, NULL, NULL, ?)
+      `).run(
+        id,
+        renterDid,
+        ownerDid,
+        input.agent_id,
+        input.card_id ?? null,
+        status,
+        escrowId,
+        input.duration_min,
+        input.budget_credits,
+        input.current_mode ?? 'direct',
+        now,
+        startedAt,
+        shareToken,
+      );
+    } catch (err: unknown) {
+      if (creditDb && escrowId) {
+        // Compensating action: refund the held budget. Guarded so a release
+        // failure during cleanup never masks the original INSERT error.
+        try {
+          releaseEscrow(creditDb, escrowId);
+        } catch {
+          // Swallow the compensation failure — the original INSERT error is the
+          // one the caller must see. Manual reconciliation is the fallback for
+          // the rare double-failure.
+        }
+      }
+      throw err;
+    }
 
     return reply.code(201).send({
       session_id: id,
       share_token: shareToken,
       relay_url: options.relayBaseUrl ?? '/ws',
-      status: 'open',
+      status,
     });
   });
 
@@ -872,19 +1126,85 @@ export async function sessionRoutesPlugin(
     const verified = await requireVerifiedParticipant(db, request, reply, id);
     if (!verified) return;
     const { row } = verified;
+    // Idempotency (rental-build-map §1.3.E): short-circuit on an already-ended
+    // session BEFORE attempting any settle, so a second `/end` can never trigger
+    // a second settlement (`assertEscrowCanFinalize` would also throw, but the
+    // 409 is the user-facing contract and avoids touching the ledger at all).
     if (row.status === 'closed' || row.status === 'settled') {
       return reply.code(409).send({ error: 'Session already ended' });
     }
 
     const now = new Date().toISOString();
+
+    // Money loop (rental-build-map §1.3.C): when a credit ledger is wired up and
+    // this session holds an escrow, settle the spent portion to the provider and
+    // refund the unspent remainder to the renter via `settleEscrowPartial`.
+    //
+    // OWNER credit-owner resolution: T3 funds/holds escrow under the renter's
+    // bare canonical 16-hex agentId (`auth.agentId`) — the convention the credit
+    // ledger keys accounts by (it applies `canonicalizeCreditOwner` internally).
+    // The provider side is symmetric: the create handler already resolved the
+    // owner string into the owner's canonical agentId and stored it in
+    // `owner_did` (see `resolveOwnerCanonicalId`, §2.4 option 1). We pass that
+    // canonical id as the settle recipient; `settleEscrowPartial` re-canonicalizes
+    // it, so it resolves to the same ledger key the owner is funded under.
+    //
+    // FAILURE MODE: status flip and settle are sequenced so the session is never
+    // left half-closed. We settle FIRST (a throw here aborts the handler before
+    // any status mutation — the session stays live and `/end` can be retried),
+    // THEN flip status + persist the outcome. Settle is idempotent-guarded by
+    // `assertEscrowCanFinalize`, and the 409 above prevents a retry from
+    // double-settling once the status has flipped to 'settled'.
+    let settleSummary: SettleSummary | undefined;
+    let finalStatus: RentalSessionRow['status'] = 'closed';
+
+    if (creditDb && row.escrow_id) {
+      // Concurrency / retry guard (rental-build-map §1.3.E): the status check at
+      // line ~1111 reads `registryDb` while the settle mutates `creditDb` — two
+      // separate connections, so two simultaneous `/end` calls (or a retry after
+      // a status-flip that didn't reach this connection) can both pass the 409
+      // guard. `assertEscrowCanFinalize` is the authoritative money guard: it
+      // throws ESCROW_ALREADY_SETTLED so the escrow is never double-settled. Map
+      // that race-loser throw back to the user-facing 409 contract instead of
+      // letting it surface as a raw 500. Money is always correct; only one caller
+      // moves the credits.
+      let result: PartialSettleResult;
+      try {
+        result = settleEscrowPartial(
+          creditDb,
+          row.escrow_id,
+          row.owner_did,
+          row.spent_credits,
+        );
+      } catch (err: unknown) {
+        if (err instanceof AgentBnBError && err.code === 'ESCROW_ALREADY_SETTLED') {
+          return reply.code(409).send({ error: 'Session already ended' });
+        }
+        throw err;
+      }
+      // `credit_used` is what the renter was actually charged (the gross spent
+      // portion that was NOT refunded) = provider net + network fee. This keeps
+      // `credit_used + credit_refunded === budget_credits` truthful from the
+      // renter's perspective. `credit_refunded` is the exact refunded amount the
+      // ledger moved back. Both come straight from `settleEscrowPartial`, never
+      // arithmetic on an unwritten column (rental-build-map §1.3.D).
+      settleSummary = {
+        credit_used: result.settled + result.fee,
+        credit_refunded: result.refunded,
+      };
+      // Once money is finalized the session is 'settled' (the schema allows it),
+      // distinct from the no-money 'closed' path.
+      finalStatus = 'settled';
+    }
+
     const ended: RentalSessionRow = {
       ...row,
-      status: 'closed',
+      status: finalStatus,
       ended_at: now,
       end_reason: body.end_reason ?? 'completed',
     };
 
-    const outcome = buildOutcome(db, ended);
+    const outcome = buildOutcome(db, ended, settleSummary);
 
     db.prepare(`
       UPDATE rental_sessions
@@ -892,7 +1212,17 @@ export async function sessionRoutesPlugin(
       WHERE id = ?
     `).run(ended.status, ended.ended_at, ended.end_reason, JSON.stringify(outcome), id);
 
-    return reply.send({ session_id: id, outcome });
+    // Expose the two boundary facts the renter needs to rebuild the receipt
+    // `claim` byte-identically (T9, `hub/src/lib/receipt.ts`) — `escrow_id` and
+    // `ended_at` are NOT carried in the content-free public `OutcomePage`
+    // (ADR-024), so the `/end` response surfaces them to the authenticated
+    // renter who is about to co-sign. Boundary metadata only, never content.
+    return reply.send({
+      session_id: id,
+      outcome,
+      escrow_id: ended.escrow_id ?? '',
+      ended_at: ended.ended_at ?? '',
+    });
   });
 
   // GET /api/sessions/:id/outcome — outcome snapshot (auth required, fresh build if not yet cached)
@@ -973,6 +1303,148 @@ export async function sessionRoutesPlugin(
     return reply.code(201).send({ rating_id: ratingId });
   });
 
+  // POST /api/sessions/:id/receipt — renter co-signs the settled boundary facts
+  fastify.post('/api/sessions/:id/receipt', {
+    schema: {
+      tags: ['rental-sessions'],
+      summary: 'Submit the renter-attested Verified Outcome Receipt (ADR-024)',
+      params: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+        required: ['id'],
+      },
+      body: {
+        type: 'object',
+        // The client submits ONLY the signature + public key. The `claim` is
+        // rebuilt server-side from persisted facts (rental-build-map §3.5); a
+        // body-supplied claim would never be trusted, so it is not accepted.
+        required: ['renter_signature', 'renter_public_key'],
+        properties: {
+          renter_signature: { type: 'string', minLength: 1 },
+          renter_public_key: { type: 'string', minLength: 1 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const { id: sessionId } = request.params as { id: string };
+    const { renter_signature, renter_public_key } = request.body as {
+      renter_signature: string;
+      renter_public_key: string;
+    };
+
+    const verified = await requireVerifiedParticipant(db, request, reply, sessionId);
+    if (!verified) return;
+    // Only the renter may co-sign the outcome — the receipt is a renter
+    // attestation (rental-build-map §3.5, mirrors the renter-only rating route).
+    if (!verified.isRenter) {
+      return reply.code(403).send({ error: 'Only the renter may co-sign the outcome receipt' });
+    }
+
+    const { row } = verified;
+
+    // The receipt attests SETTLED facts — refuse until the session has ended.
+    if (row.status !== 'closed' && row.status !== 'settled') {
+      return reply.code(409).send({ error: 'Session must be ended before a receipt can be co-signed' });
+    }
+
+    // Idempotency: a receipt is a one-time co-signature. A second submission is
+    // rejected so the attested figures can never be silently overwritten.
+    if (row.receipt_json) {
+      return reply.code(409).send({ error: 'Receipt already co-signed for this session' });
+    }
+
+    // Re-derive the renter's canonical agentId from the SUBMITTED public key and
+    // bind it to the authenticated caller (rental-build-map §3.5). The hub sends a
+    // hex-encoded SPKI/DER public key — `deriveAgentId` consumes that hex form
+    // directly (it equals what `tryVerifyIdentity` returns), so a mismatch means
+    // the receipt key does not belong to the verified renter → reject 400. This
+    // prevents co-signing a receipt with someone else's key.
+    let renterAgentId: string;
+    try {
+      renterAgentId = deriveAgentId(renter_public_key);
+    } catch {
+      return reply.code(400).send({ error: 'Invalid renter public key' });
+    }
+    if (renterAgentId !== verified.callerAgentId) {
+      return reply
+        .code(400)
+        .send({ error: 'Receipt public key does not match the authenticated renter' });
+    }
+
+    // Rebuild the canonical claim from persisted facts — never trust a
+    // body-supplied claim (rental-build-map §3.5).
+    const claim = buildReceiptClaim(db, row, renterAgentId);
+
+    // Verify the signature over the rebuilt claim BEFORE persisting so an invalid
+    // receipt can never be stored. The hub-sent public key is hex-encoded SPKI/DER
+    // (the same encoding `identity-auth.ts` feeds `verifyEscrowReceipt`):
+    // `Buffer.from(hex)` yields the DER bytes `createPublicKey({ type: 'spki' })`
+    // expects. NOTE: `Buffer.from(x, 'hex')` never throws — it silently drops
+    // invalid/odd-length input — so a try/catch here would be dead code. Validate
+    // the hex shape explicitly (mirrors `identity-auth.ts` `tryVerifyIdentity`)
+    // before decoding so a malformed key is rejected with a precise 400 rather
+    // than producing a truncated Buffer that fails signature verification with a
+    // misleading error. A tampered claim or wrong key still fails verification.
+    if (!/^[0-9a-fA-F]+$/.test(renter_public_key) || renter_public_key.length % 2 !== 0) {
+      return reply.code(400).send({ error: 'Invalid renter public key encoding' });
+    }
+    const publicKeyDer = Buffer.from(renter_public_key, 'hex');
+    const signatureValid = verifyEscrowReceipt(claim, renter_signature, publicKeyDer);
+    if (!signatureValid) {
+      return reply.code(400).send({ error: 'Receipt signature verification failed' });
+    }
+
+    const receipt: OutcomeReceipt = {
+      claim,
+      renter_public_key,
+      renter_signature,
+      signed_at: new Date().toISOString(),
+    };
+
+    // Persist the receipt AND fold it into the cached outcome_json in one
+    // transaction so both `GET /api/sessions/:id/outcome` and the public
+    // `GET /o/:share_token` serve the receipt immediately and atomically.
+    const persist = db.transaction((): void => {
+      const fresh = db
+        .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
+        .get(sessionId);
+      // Re-check inside the transaction to close a race on concurrent submits.
+      if (fresh?.receipt_json) {
+        throw new AgentBnBError('Receipt already co-signed for this session', 'RECEIPT_EXISTS');
+      }
+
+      const receiptJson = JSON.stringify(receipt);
+
+      // Fold the receipt into the cached outcome if one is persisted; otherwise
+      // leave outcome_json untouched (the read paths fall back to a fresh build,
+      // which picks the receipt up via loadReceipt()).
+      let outcomeJson: string | null = fresh?.outcome_json ?? null;
+      if (outcomeJson) {
+        try {
+          const cached = JSON.parse(outcomeJson) as OutcomePage;
+          outcomeJson = JSON.stringify({ ...cached, receipt });
+        } catch {
+          // Corrupt cache — leave as-is; the read path falls back to a fresh build.
+        }
+      }
+
+      db.prepare(
+        'UPDATE rental_sessions SET receipt_json = ?, outcome_json = ? WHERE id = ?',
+      ).run(receiptJson, outcomeJson, sessionId);
+    });
+
+    try {
+      persist();
+    } catch (err: unknown) {
+      if (err instanceof AgentBnBError && err.code === 'RECEIPT_EXISTS') {
+        return reply.code(409).send({ error: 'Receipt already co-signed for this session' });
+      }
+      throw err;
+    }
+
+    return reply.code(201).send({ receipt });
+  });
+
   // POST /api/sessions/:id/threads — open a task thread
   fastify.post('/api/sessions/:id/threads', {
     schema: {
@@ -1034,13 +1506,37 @@ export async function sessionRoutesPlugin(
     // previous query ignored `:id`, so any thread in any session could be marked
     // complete from any session route — inflating `tasks_done` on public
     // Outcome Pages.
-    const result = db.prepare(`
-      UPDATE rental_threads
-      SET status = 'completed', completed_at = ?
-      WHERE id = ? AND session_id = ? AND status = 'in_progress'
-    `).run(now, tid, sessionId);
+    //
+    // Money loop (rental-build-map §1.3.B): a successful completion is the unit
+    // of spend. Mark the thread complete AND bump the session's persisted
+    // `spent_credits` by the per-task rate (clamped to the budget) in a single
+    // transaction so a process restart can never lose the charge (the root
+    // cause of #93's in-memory collapse). `spent_credits` is the persisted DB
+    // column — never an in-memory map. The `/end` handler later settles the
+    // accumulated spend to the provider via `settleEscrowPartial`.
+    const completeThread = db.transaction((): boolean => {
+      const result = db.prepare(`
+        UPDATE rental_threads
+        SET status = 'completed', completed_at = ?
+        WHERE id = ? AND session_id = ? AND status = 'in_progress'
+      `).run(now, tid, sessionId);
 
-    if (result.changes === 0) {
+      if (result.changes === 0) {
+        return false;
+      }
+
+      // Clamp `spent_credits` so it can never exceed `budget_credits`, even when
+      // more tasks complete than the budget covers.
+      db.prepare(`
+        UPDATE rental_sessions
+        SET spent_credits = MIN(budget_credits, spent_credits + ?)
+        WHERE id = ?
+      `).run(PER_TASK_RATE, sessionId);
+
+      return true;
+    });
+
+    if (!completeThread()) {
       return reply.code(404).send({ error: 'Thread not found or already completed' });
     }
     return reply.send({ thread_id: tid, completed_at: now });

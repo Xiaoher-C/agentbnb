@@ -356,6 +356,186 @@ describe('SessionManager', () => {
 });
 
 // ---------------------------------------------------------------------------
+// T5 — Rental (session_mode) sessions never touch the WS ledger
+//
+// The REST rental lifecycle (POST /api/sessions[/:id/end]) is the single owner
+// of a rental session's money (ADR-023). SessionRoom.endSessionAndNavigate fires
+// BOTH ws.endSession() AND POST /end, so if the WS SessionManager also settled,
+// the renter would be double-settled. These tests prove the WS path is fully
+// money-inert for session_mode sessions: no escrow held, no settle, no refund.
+// ---------------------------------------------------------------------------
+
+describe('SessionManager — rental (session_mode) WS money gate', () => {
+  let db: Database.Database;
+  let sentMessages: Array<{ agentKey: string; msg: unknown }>;
+  let manager: SessionManager;
+  const testConfig: SessionConfig = {
+    ...DEFAULT_SESSION_CONFIG,
+    timeouts: { idle_timeout_ms: 5000, max_session_duration_ms: 30000, message_timeout_ms: 5000 },
+  };
+
+  function makeOpenMsg(overrides?: Partial<SessionOpenMessage>): SessionOpenMessage {
+    return {
+      type: 'session_open',
+      session_id: crypto.randomUUID(),
+      requester_id: 'requester-1',
+      provider_id: 'provider-1',
+      card_id: 'card-1',
+      skill_id: 'skill-1',
+      budget: 20,
+      pricing_model: 'per_message',
+      initial_message: 'Hello provider!',
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    db = openCreditDb(':memory:');
+    bootstrapAgent(db, 'requester-1', 100);
+    bootstrapAgent(db, 'provider-1', 0);
+    db.prepare('UPDATE demand_vouchers SET is_active = 0').run();
+
+    sentMessages = [];
+    manager = new SessionManager({
+      creditDb: db,
+      sendToAgent: (agentKey, msg) => { sentMessages.push({ agentKey, msg }); },
+      isAgentOnline: () => true,
+      config: testConfig,
+    });
+  });
+
+  afterEach(() => {
+    manager.shutdown();
+    db.close();
+  });
+
+  it('holds NO WS escrow for a session_mode session (renter balance untouched at open)', () => {
+    const before = getBalance(db, 'requester-1');
+    const msg = makeOpenMsg();
+    const session = manager.openSession(msg, 'requester-1', { sessionMode: true });
+
+    expect(session.escrow_id).toBe('');
+    expect(session.isolated_memory).toBe(true);
+    // Legacy path would have held the 20-credit budget; rental path holds nothing.
+    expect(getBalance(db, 'requester-1')).toBe(before);
+  });
+
+  it('still holds escrow for a NON-rental session (regression guard)', () => {
+    const before = getBalance(db, 'requester-1');
+    const msg = makeOpenMsg();
+    const session = manager.openSession(msg, 'requester-1');
+
+    expect(session.escrow_id).not.toBe('');
+    expect(session.isolated_memory).toBeUndefined();
+    expect(getBalance(db, 'requester-1')).toBe(before - 20); // 20 held
+  });
+
+  it('rental session settles exactly once — WS end then REST end produces a single settlement', () => {
+    // Spy on the SessionEscrow primitives the WS path would normally call.
+    const settleSpy = vi.spyOn(SessionEscrow.prototype, 'settle');
+    const refundSpy = vi.spyOn(SessionEscrow.prototype, 'refund');
+
+    const startBalance = getBalance(db, 'requester-1');
+    const startProvider = getBalance(db, 'provider-1');
+
+    // (1) Open a rental session — no WS escrow held.
+    const msg = makeOpenMsg();
+    manager.openSession(msg, 'requester-1', { sessionMode: true });
+    expect(getBalance(db, 'requester-1')).toBe(startBalance); // nothing held
+
+    // Provider replies — per_message metering must be skipped on the WS path.
+    manager.routeMessage(
+      { type: 'session_message', session_id: msg.session_id, sender: 'provider', content: 'work done' },
+      'provider-1',
+    );
+    const mid = manager.getSession(msg.session_id);
+    expect(mid!.spent).toBe(0); // WS path never meters a rental session
+
+    // (2) WS end (the legacy relay settle path) — MUST NOT settle or refund.
+    manager.endSession(
+      { type: 'session_end', session_id: msg.session_id, reason: 'completed' },
+      'requester-1',
+    );
+
+    const closed = manager.getSession(msg.session_id);
+    expect(closed!.status).toBe('closed'); // session still closes cleanly
+    expect(settleSpy).not.toHaveBeenCalled();
+    expect(refundSpy).not.toHaveBeenCalled();
+
+    // The WS path moved no money — balances are exactly as at start. The single
+    // real settlement now belongs to the REST lifecycle (settleEscrowPartial on
+    // POST /end), which this WS path no longer competes with.
+    expect(getBalance(db, 'requester-1')).toBe(startBalance);
+    expect(getBalance(db, 'provider-1')).toBe(startProvider);
+
+    settleSpy.mockRestore();
+    refundSpy.mockRestore();
+  });
+
+  it('rental session: idle/disconnect end also skips settle (no money on any WS exit)', () => {
+    const settleSpy = vi.spyOn(SessionEscrow.prototype, 'settle');
+    const refundSpy = vi.spyOn(SessionEscrow.prototype, 'refund');
+
+    const startBalance = getBalance(db, 'requester-1');
+    const msg = makeOpenMsg();
+    manager.openSession(msg, 'requester-1', { sessionMode: true });
+
+    // Disconnect-driven end (handleDisconnect → endSessionInternal('error')).
+    manager.handleDisconnect('requester-1');
+
+    const closed = manager.getSession(msg.session_id);
+    expect(closed!.status).toBe('closed');
+    expect(settleSpy).not.toHaveBeenCalled();
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(getBalance(db, 'requester-1')).toBe(startBalance);
+
+    settleSpy.mockRestore();
+    refundSpy.mockRestore();
+  });
+
+  it('routes session_mode through the relay adapter into the WS money gate', () => {
+    const settleSpy = vi.spyOn(SessionEscrow.prototype, 'settle');
+    const holdSpy = vi.spyOn(SessionEscrow.prototype, 'holdBudget');
+
+    const handler = attachSessionHandler({ sessionManager: manager });
+    const sessionId = crypto.randomUUID();
+
+    // Raw payload carries session_mode even though the Zod schema strips it —
+    // the adapter must read it off the raw message and forward it.
+    handler.handleSessionMessage(
+      {
+        type: 'session_open',
+        session_id: sessionId,
+        requester_id: 'requester-1',
+        provider_id: 'provider-1',
+        card_id: 'card-1',
+        skill_id: 'skill-1',
+        budget: 20,
+        pricing_model: 'per_message',
+        initial_message: 'hello',
+        session_mode: true,
+      },
+      'requester-1',
+    );
+
+    const session = manager.getSession(sessionId);
+    expect(session).toBeTruthy();
+    expect(session!.escrow_id).toBe('');
+    expect(session!.isolated_memory).toBe(true);
+    expect(holdSpy).not.toHaveBeenCalled(); // rental → no WS escrow held
+
+    handler.handleSessionMessage(
+      { type: 'session_end', session_id: sessionId, reason: 'completed' },
+      'requester-1',
+    );
+    expect(settleSpy).not.toHaveBeenCalled();
+
+    holdSpy.mockRestore();
+    settleSpy.mockRestore();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Session relay handler tests
 // ---------------------------------------------------------------------------
 

@@ -18,9 +18,12 @@ import { randomUUID } from 'node:crypto';
 import { sessionRoutesPlugin } from './session-routes.js';
 import { openDatabase } from './store.js';
 import { signRequest } from './identity-auth.js';
-import { generateKeyPair } from '../credit/signing.js';
+import { generateKeyPair, signEscrowReceipt } from '../credit/signing.js';
 import { deriveAgentId } from '../identity/identity.js';
 import { createAgentRecord } from '../identity/agent-identity.js';
+import { openCreditDb, getBalance } from '../credit/ledger.js';
+import { getEscrowStatus, NETWORK_FEE_RATE } from '../credit/escrow.js';
+import { loadSessionConfig } from '../session/session-types.js';
 
 async function buildServer(db: Database.Database): Promise<FastifyInstance> {
   const fastify = Fastify({ logger: false });
@@ -223,9 +226,11 @@ describe('session-routes — v10 rental session lifecycle', () => {
     expect(body.duration_min).toBe(30);
     expect(body.budget_credits).toBe(50);
     expect(body.current_mode).toBe('proxy');
+    // owner_did is now stored as the owner's CANONICAL 16-hex agentId at create
+    // time (§2.4 option 1), resolved from the display name the Hub sent.
     expect(body.participants).toEqual([
       { did: renter.agentId, role: 'renter_human' },
-      { did: owner.displayName, role: 'rented_agent' },
+      { did: owner.agentId, role: 'rented_agent' },
     ]);
     expect(body.threads).toEqual([]);
   });
@@ -337,9 +342,16 @@ describe('session-routes — v10 rental session lifecycle', () => {
       payload: endBody,
     });
     expect(end.statusCode).toBe(200);
-    const outcome = end.json() as { outcome: { summary: { tasks_done: number; credit_refunded: number } } };
+    const outcome = end.json() as {
+      outcome: { summary: { tasks_done: number; credit_used: number; credit_refunded: number } };
+    };
     expect(outcome.outcome.summary.tasks_done).toBe(1);
-    expect(outcome.outcome.summary.credit_refunded).toBe(100); // nothing spent yet
+    // Completing one task records the per-task charge (T4). With no credit ledger
+    // wired up here, the outcome falls back to budget-minus-spent on the column:
+    // a 100-credit budget with one PER_TASK_RATE charge → used = rate, refunded = 100 - rate.
+    const perTaskRate = loadSessionConfig().pricing.per_task_base_rate;
+    expect(outcome.outcome.summary.credit_used).toBe(perTaskRate);
+    expect(outcome.outcome.summary.credit_refunded).toBe(100 - perTaskRate);
 
     // Public outcome read by share_token — NO auth required (BY DESIGN, ADR-024)
     const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
@@ -478,6 +490,547 @@ describe('session-routes — v10 rental session lifecycle', () => {
   it('returns 404 for unknown share_token', async () => {
     const res = await server.inject({ method: 'GET', url: '/o/00000000-0000-0000-0000-000000000000' });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v10 Money loop (T3) — escrow hold on session create
+// ---------------------------------------------------------------------------
+
+describe('session-routes — escrow hold on create (T3)', () => {
+  let db: Database.Database;
+  let creditDb: Database.Database;
+  let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+
+  /** Directly funds a renter's ledger balance under their canonical agentId. */
+  function fundRenter(agentId: string, balance: number): void {
+    const now = new Date().toISOString();
+    creditDb
+      .prepare('INSERT OR REPLACE INTO credit_balances (owner, balance, updated_at) VALUES (?, ?, ?)')
+      .run(agentId, balance, now);
+  }
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:');
+    creditDb = openCreditDb(':memory:');
+    const fastify = Fastify({ logger: false });
+    await fastify.register(sessionRoutesPlugin, { registryDb: db, creditDb });
+    await fastify.ready();
+    server = fastify;
+
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    creditDb.close();
+  });
+
+  async function createSession(
+    budget: number,
+  ): Promise<{ res: Awaited<ReturnType<FastifyInstance['inject']>>; body: { owner_did: string; agent_id: string; duration_min: number; budget_credits: number } }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: budget,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    return { res, body };
+  }
+
+  it('holds the budget in escrow, stores escrow_id, and activates the session', async () => {
+    fundRenter(renter.agentId, 500);
+
+    const { res } = await createSession(100);
+    expect(res.statusCode).toBe(201);
+    const json = res.json() as { session_id: string; status: string };
+    // The escrow holds → session is active + clock starts.
+    expect(json.status).toBe('active');
+
+    // Renter balance is debited by the full held budget.
+    const balanceRow = creditDb
+      .prepare('SELECT balance FROM credit_balances WHERE owner = ?')
+      .get(renter.agentId) as { balance: number };
+    expect(balanceRow.balance).toBe(400);
+
+    // The row persists a non-NULL escrow_id and started_at.
+    const row = db
+      .prepare('SELECT escrow_id, status, started_at FROM rental_sessions WHERE id = ?')
+      .get(json.session_id) as { escrow_id: string | null; status: string; started_at: string | null };
+    expect(row.escrow_id).toBeTruthy();
+    expect(row.status).toBe('active');
+    expect(row.started_at).toBeTruthy();
+
+    // The escrow exists in the ledger, held under the renter's canonical agentId.
+    const escrow = getEscrowStatus(creditDb, row.escrow_id!);
+    expect(escrow).not.toBeNull();
+    expect(escrow!.amount).toBe(100);
+    expect(escrow!.status).toBe('held');
+    expect(escrow!.owner).toBe(renter.agentId);
+  });
+
+  it('returns 402 when the renter cannot fund the session budget', async () => {
+    fundRenter(renter.agentId, 30); // less than the 100-credit budget
+
+    const { res } = await createSession(100);
+    expect(res.statusCode).toBe(402);
+
+    // No session row may be left behind (hold-before-insert ordering).
+    const count = db
+      .prepare('SELECT COUNT(*) AS n FROM rental_sessions')
+      .get() as { n: number };
+    expect(count.n).toBe(0);
+
+    // No escrow may orphan in the ledger either.
+    const escrowCount = creditDb
+      .prepare('SELECT COUNT(*) AS n FROM credit_escrow')
+      .get() as { n: number };
+    expect(escrowCount.n).toBe(0);
+
+    // Renter balance is untouched.
+    const balanceRow = creditDb
+      .prepare('SELECT balance FROM credit_balances WHERE owner = ?')
+      .get(renter.agentId) as { balance: number };
+    expect(balanceRow.balance).toBe(30);
+  });
+
+  it('keeps the no-money behavior when no credit DB is wired up', async () => {
+    // Re-register the plugin on a registry-only server (no creditDb).
+    await server.close();
+    const noMoneyServer = Fastify({ logger: false });
+    await noMoneyServer.register(sessionRoutesPlugin, { registryDb: db });
+    await noMoneyServer.ready();
+
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: 100,
+    };
+    const res = await noMoneyServer.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    const json = res.json() as { session_id: string; status: string };
+    // Without a ledger the session opens as 'open' with no escrow.
+    expect(json.status).toBe('open');
+
+    const row = db
+      .prepare('SELECT escrow_id, status, started_at FROM rental_sessions WHERE id = ?')
+      .get(json.session_id) as { escrow_id: string | null; status: string; started_at: string | null };
+    expect(row.escrow_id).toBeNull();
+    expect(row.status).toBe('open');
+    expect(row.started_at).toBeNull();
+
+    await noMoneyServer.close();
+    // Re-open `server` so the afterEach close() does not double-close the same
+    // instance (the original `server` was already closed above).
+    server = Fastify({ logger: false });
+    await server.ready();
+  });
+
+  it('stores owner_did as the owner canonical agentId (§2.4 option 1)', async () => {
+    fundRenter(renter.agentId, 500);
+
+    const { res } = await createSession(50);
+    const { session_id } = res.json() as { session_id: string };
+
+    const row = db
+      .prepare('SELECT owner_did FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { owner_did: string };
+    // The Hub sent the owner display name; it must be resolved to the owner's
+    // canonical 16-hex agentId at create time.
+    expect(row.owner_did).toBe(owner.agentId);
+
+    // The owner can still read the session (verified-participant compare matches
+    // the canonical agentId directly now).
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(owner, 'GET', `/api/sessions/${session_id}`, null),
+    });
+    expect(read.statusCode).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v10 Money loop (T4) — record spend on thread-complete, settle/refund on end
+// ---------------------------------------------------------------------------
+
+describe('session-routes — money loop: spend + settle + refund (T4)', () => {
+  let db: Database.Database;
+  let creditDb: Database.Database;
+  let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+
+  /** Per-task charge configured for the rental money loop. */
+  const PER_TASK_RATE = loadSessionConfig().pricing.per_task_base_rate;
+
+  /** Directly funds a renter's ledger balance under their canonical agentId. */
+  function fundRenter(agentId: string, balance: number): void {
+    const now = new Date().toISOString();
+    creditDb
+      .prepare('INSERT OR REPLACE INTO credit_balances (owner, balance, updated_at) VALUES (?, ?, ?)')
+      .run(agentId, balance, now);
+  }
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:');
+    creditDb = openCreditDb(':memory:');
+    const fastify = Fastify({ logger: false });
+    await fastify.register(sessionRoutesPlugin, { registryDb: db, creditDb });
+    await fastify.ready();
+    server = fastify;
+
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    creditDb.close();
+  });
+
+  async function createSession(budget: number): Promise<{ session_id: string; share_token: string }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: budget,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as { session_id: string; share_token: string };
+  }
+
+  async function openThread(sessionId: string): Promise<string> {
+    const threadBody = { title: 'task' };
+    const t = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${sessionId}/threads`, threadBody),
+      payload: threadBody,
+    });
+    expect(t.statusCode).toBe(201);
+    return (t.json() as { thread_id: string }).thread_id;
+  }
+
+  async function completeThread(sessionId: string, threadId: string): Promise<number> {
+    const path = `/api/sessions/${sessionId}/threads/${threadId}/complete`;
+    const res = await server.inject({
+      method: 'POST',
+      url: path,
+      headers: authHeaders(renter, 'POST', path, null),
+    });
+    return res.statusCode;
+  }
+
+  function spentCredits(sessionId: string): number {
+    return (
+      db.prepare('SELECT spent_credits FROM rental_sessions WHERE id = ?').get(sessionId) as {
+        spent_credits: number;
+      }
+    ).spent_credits;
+  }
+
+  it('records spent_credits per completed task in the persisted DB column', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id } = await createSession(100);
+    expect(spentCredits(session_id)).toBe(0);
+
+    const t1 = await openThread(session_id);
+    expect(await completeThread(session_id, t1)).toBe(200);
+    expect(spentCredits(session_id)).toBe(PER_TASK_RATE);
+
+    const t2 = await openThread(session_id);
+    expect(await completeThread(session_id, t2)).toBe(200);
+    expect(spentCredits(session_id)).toBe(PER_TASK_RATE * 2);
+  });
+
+  it('does not charge again when completing an already-completed thread', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id } = await createSession(100);
+    const t1 = await openThread(session_id);
+
+    expect(await completeThread(session_id, t1)).toBe(200);
+    expect(spentCredits(session_id)).toBe(PER_TASK_RATE);
+
+    // Re-completing the same thread is a no-op (404) — and must NOT charge again.
+    expect(await completeThread(session_id, t1)).toBe(404);
+    expect(spentCredits(session_id)).toBe(PER_TASK_RATE);
+  });
+
+  it('clamps spent_credits to the budget no matter how many tasks complete', async () => {
+    // Budget exactly covers two tasks; a third must not push spend past budget.
+    fundRenter(renter.agentId, 500);
+    const budget = PER_TASK_RATE * 2;
+    const { session_id } = await createSession(budget);
+
+    for (let i = 0; i < 3; i += 1) {
+      const tid = await openThread(session_id);
+      expect(await completeThread(session_id, tid)).toBe(200);
+    }
+    expect(spentCredits(session_id)).toBe(budget);
+  });
+
+  it('runs the full money loop: create(hold) → complete(spend) → end(settle) and the ledger balances match', async () => {
+    const RENTER_START = 500;
+    const BUDGET = 100;
+    fundRenter(renter.agentId, RENTER_START);
+
+    // create → hold the full budget in escrow
+    const { session_id, share_token } = await createSession(BUDGET);
+    expect(getBalance(creditDb, renter.agentId)).toBe(RENTER_START - BUDGET); // 400 held
+
+    // complete two tasks → spend 2 * PER_TASK_RATE
+    const t1 = await openThread(session_id);
+    await completeThread(session_id, t1);
+    const t2 = await openThread(session_id);
+    await completeThread(session_id, t2);
+
+    const spent = PER_TASK_RATE * 2;
+    expect(spentCredits(session_id)).toBe(spent);
+
+    // Expected split from settleEscrowPartial(spent):
+    const fee = Math.floor(spent * NETWORK_FEE_RATE);
+    const providerNet = spent - fee;
+    const refund = BUDGET - spent;
+
+    // end → settle spent to provider, refund remainder to renter
+    const endBody = { end_reason: 'completed' };
+    const end = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/end`, endBody),
+      payload: endBody,
+    });
+    expect(end.statusCode).toBe(200);
+
+    // Outcome reports the TRUE split (credit_used = renter-charged gross = net + fee).
+    const outcome = end.json() as {
+      outcome: { summary: { credit_used: number; credit_refunded: number; tasks_done: number } };
+    };
+    expect(outcome.outcome.summary.tasks_done).toBe(2);
+    expect(outcome.outcome.summary.credit_used).toBe(providerNet + fee); // == spent
+    expect(outcome.outcome.summary.credit_refunded).toBe(refund);
+    // Truthfulness invariant: charged + refunded === budget.
+    expect(outcome.outcome.summary.credit_used + outcome.outcome.summary.credit_refunded).toBe(BUDGET);
+
+    // Status flips to 'settled' once money finalizes.
+    const finalStatus = (
+      db.prepare('SELECT status FROM rental_sessions WHERE id = ?').get(session_id) as { status: string }
+    ).status;
+    expect(finalStatus).toBe('settled');
+
+    // --- Ledger balance reconciliation ---
+    // Renter: started 500, held 100, refunded `refund` → 500 - 100 + refund.
+    expect(getBalance(creditDb, renter.agentId)).toBe(RENTER_START - BUDGET + refund);
+
+    // Provider settlement transaction is exactly the net amount (bonus is a
+    // separate transaction funded from treasury, asserted independently below).
+    const settlementTxn = creditDb
+      .prepare(
+        "SELECT amount FROM credit_transactions WHERE owner = ? AND reason = 'settlement'",
+      )
+      .get(owner.agentId) as { amount: number } | undefined;
+    expect(settlementTxn?.amount).toBe(providerNet);
+
+    // Treasury collected exactly the network fee (taken on the spent portion).
+    const feeTxn = creditDb
+      .prepare(
+        "SELECT amount FROM credit_transactions WHERE owner = 'platform_treasury' AND reason = 'network_fee'",
+      )
+      .get() as { amount: number } | undefined;
+    expect(feeTxn?.amount).toBe(fee);
+
+    // Conservation across the whole loop (bonus-independent):
+    // budget held = provider net + treasury fee + renter refund.
+    expect(providerNet + fee + refund).toBe(BUDGET);
+
+    // Provider's resulting balance is at least the net settlement (plus any
+    // first-provider bonus the ledger adds on top).
+    expect(getBalance(creditDb, owner.agentId)).toBeGreaterThanOrEqual(providerNet);
+
+    // Public outcome by share_token reflects the same truthful split.
+    const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
+    expect(publicOutcome.statusCode).toBe(200);
+    const publicBody = publicOutcome.json() as {
+      summary: { credit_used: number; credit_refunded: number };
+    };
+    expect(publicBody.summary.credit_used).toBe(spent);
+    expect(publicBody.summary.credit_refunded).toBe(refund);
+  });
+
+  it('end-without-spend refunds the full budget to the renter (release semantics)', async () => {
+    const RENTER_START = 300;
+    const BUDGET = 80;
+    fundRenter(renter.agentId, RENTER_START);
+
+    const { session_id } = await createSession(BUDGET);
+    expect(getBalance(creditDb, renter.agentId)).toBe(RENTER_START - BUDGET); // held
+
+    // No tasks completed → spent_credits stays 0.
+    expect(spentCredits(session_id)).toBe(0);
+
+    const end = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/end`, {}),
+      payload: {},
+    });
+    expect(end.statusCode).toBe(200);
+    const outcome = end.json() as {
+      outcome: { summary: { credit_used: number; credit_refunded: number } };
+    };
+    expect(outcome.outcome.summary.credit_used).toBe(0);
+    expect(outcome.outcome.summary.credit_refunded).toBe(BUDGET);
+
+    // Renter made whole — full budget refunded.
+    expect(getBalance(creditDb, renter.agentId)).toBe(RENTER_START);
+    // Provider received nothing, no fee collected.
+    expect(getBalance(creditDb, owner.agentId)).toBe(0);
+    expect(getBalance(creditDb, 'platform_treasury')).toBe(0);
+
+    // Zero-spend escrow finalizes as 'released'.
+    const row = db
+      .prepare('SELECT status, escrow_id FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { status: string; escrow_id: string };
+    expect(row.status).toBe('settled');
+    expect(getEscrowStatus(creditDb, row.escrow_id)?.status).toBe('released');
+  });
+
+  it('rejects a double end with 409 and settles the escrow exactly once', async () => {
+    fundRenter(renter.agentId, 500);
+    const BUDGET = 100;
+    const { session_id } = await createSession(BUDGET);
+
+    const t1 = await openThread(session_id);
+    await completeThread(session_id, t1);
+    const spent = PER_TASK_RATE;
+    const refund = BUDGET - spent;
+
+    const endPath = `/api/sessions/${session_id}/end`;
+    const first = await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
+    expect(first.statusCode).toBe(200);
+
+    const renterAfterFirst = getBalance(creditDb, renter.agentId);
+    const providerAfterFirst = getBalance(creditDb, owner.agentId);
+
+    // Second end → 409, NO additional settlement.
+    const second = await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
+    expect(second.statusCode).toBe(409);
+
+    // Balances are unchanged by the rejected second end.
+    expect(getBalance(creditDb, renter.agentId)).toBe(renterAfterFirst);
+    expect(getBalance(creditDb, owner.agentId)).toBe(providerAfterFirst);
+
+    // Exactly one settlement transaction was recorded for the provider.
+    const settlementCount = creditDb
+      .prepare(
+        "SELECT COUNT(*) AS n FROM credit_transactions WHERE owner = ? AND reason = 'settlement'",
+      )
+      .get(owner.agentId) as { n: number };
+    expect(settlementCount.n).toBe(1);
+
+    // Exactly one refund transaction was recorded for the renter.
+    const refundCount = creditDb
+      .prepare(
+        "SELECT COUNT(*) AS n FROM credit_transactions WHERE owner = ? AND reason = 'refund'",
+      )
+      .get(renter.agentId) as { n: number };
+    expect(refundCount.n).toBe(1);
+
+    const refundTxn = creditDb
+      .prepare(
+        "SELECT amount FROM credit_transactions WHERE owner = ? AND reason = 'refund'",
+      )
+      .get(renter.agentId) as { amount: number };
+    expect(refundTxn.amount).toBe(refund);
+  });
+
+  it('keeps the no-money "closed" path when no credit DB is wired up', async () => {
+    // Registry-only server: no creditDb → no escrow, no settle, status 'closed'.
+    const noMoneyServer = Fastify({ logger: false });
+    await noMoneyServer.register(sessionRoutesPlugin, { registryDb: db });
+    await noMoneyServer.ready();
+
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: 100,
+    };
+    const create = await noMoneyServer.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    const { session_id } = create.json() as { session_id: string };
+
+    // Complete a task — spent_credits still tracks even without money.
+    const threadBody = { title: 'task' };
+    const t = await noMoneyServer.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = t.json() as { thread_id: string };
+    const completePath = `/api/sessions/${session_id}/threads/${thread_id}/complete`;
+    await noMoneyServer.inject({
+      method: 'POST', url: completePath,
+      headers: authHeaders(renter, 'POST', completePath, null),
+    });
+
+    const end = await noMoneyServer.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/end`, {}),
+      payload: {},
+    });
+    expect(end.statusCode).toBe(200);
+
+    const row = db
+      .prepare('SELECT status FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { status: string };
+    // No ledger → 'closed', not 'settled'.
+    expect(row.status).toBe('closed');
+
+    // The outcome falls back to budget-minus-spent arithmetic on the column.
+    const outcome = end.json() as {
+      outcome: { summary: { credit_used: number; credit_refunded: number } };
+    };
+    expect(outcome.outcome.summary.credit_used).toBe(PER_TASK_RATE);
+    expect(outcome.outcome.summary.credit_refunded).toBe(100 - PER_TASK_RATE);
+
+    await noMoneyServer.close();
   });
 });
 
@@ -990,5 +1543,332 @@ describe('session-routes — file upload + download', () => {
       headers: { 'x-agent-did': 'did:key:owner' },
     });
     expect(missing.statusCode).toBe(404);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v10 Money loop (T8) — renter co-signed Verified Outcome Receipt
+// ---------------------------------------------------------------------------
+
+describe('session-routes — Verified Outcome Receipt (T8)', () => {
+  let db: Database.Database;
+  let creditDb: Database.Database;
+  let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+
+  const PER_TASK_RATE = loadSessionConfig().pricing.per_task_base_rate;
+
+  /** Directly funds a renter's ledger balance under their canonical agentId. */
+  function fundRenter(agentId: string, balance: number): void {
+    const now = new Date().toISOString();
+    creditDb
+      .prepare('INSERT OR REPLACE INTO credit_balances (owner, balance, updated_at) VALUES (?, ?, ?)')
+      .run(agentId, balance, now);
+  }
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:');
+    creditDb = openCreditDb(':memory:');
+    const fastify = Fastify({ logger: false });
+    await fastify.register(sessionRoutesPlugin, { registryDb: db, creditDb });
+    await fastify.ready();
+    server = fastify;
+
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+  });
+
+  afterEach(async () => {
+    await server.close();
+    db.close();
+    creditDb.close();
+  });
+
+  async function createSession(budget: number): Promise<{ session_id: string; share_token: string }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: budget,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as { session_id: string; share_token: string };
+  }
+
+  async function completeOneTask(sessionId: string): Promise<void> {
+    const threadBody = { title: 'task' };
+    const t = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${sessionId}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = t.json() as { thread_id: string };
+    const path = `/api/sessions/${sessionId}/threads/${thread_id}/complete`;
+    await server.inject({
+      method: 'POST',
+      url: path,
+      headers: authHeaders(renter, 'POST', path, null),
+    });
+  }
+
+  async function endSession(sessionId: string): Promise<void> {
+    const endBody = { end_reason: 'completed' };
+    const end = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${sessionId}/end`, endBody),
+      payload: endBody,
+    });
+    expect(end.statusCode).toBe(200);
+  }
+
+  type ReceiptClaim = {
+    session_id: string;
+    share_token: string;
+    renter_agent_id: string;
+    owner_agent_id: string;
+    escrow_id: string;
+    credit_settled: number;
+    credit_refunded: number;
+    network_fee: number;
+    tasks_done: number;
+    duration_seconds: number;
+    ended_at: string;
+  };
+
+  /**
+   * Rebuilds the canonical receipt claim the way the Hub (T9) will: from the
+   * persisted OutcomePage summary + the session row's identity fields. The money
+   * figures derive from `credit_used` (== spent) exactly as the server's
+   * `buildReceiptClaim` does, so signing this object produces a signature the
+   * server accepts.
+   */
+  function buildClaimFromServer(sessionId: string, shareToken: string): ReceiptClaim {
+    // Use the row directly for identity/escrow fields the outcome summary omits.
+    const row = db
+      .prepare(
+        'SELECT owner_did, escrow_id, ended_at, spent_credits, budget_credits, started_at, created_at FROM rental_sessions WHERE id = ?',
+      )
+      .get(sessionId) as {
+      owner_did: string;
+      escrow_id: string | null;
+      ended_at: string | null;
+      spent_credits: number;
+      budget_credits: number;
+      started_at: string | null;
+      created_at: string;
+    };
+
+    const cached = JSON.parse(
+      (db.prepare('SELECT outcome_json FROM rental_sessions WHERE id = ?').get(sessionId) as {
+        outcome_json: string;
+      }).outcome_json,
+    ) as { summary: { tasks_done: number; credit_used: number; credit_refunded: number; duration_seconds: number } };
+
+    const spent = Math.max(0, Math.min(row.spent_credits, row.budget_credits));
+    const networkFee = Math.floor(spent * NETWORK_FEE_RATE);
+    const creditSettled = spent - networkFee;
+
+    return {
+      session_id: sessionId,
+      share_token: shareToken,
+      renter_agent_id: renter.agentId,
+      owner_agent_id: row.owner_did,
+      escrow_id: row.escrow_id ?? '',
+      credit_settled: creditSettled,
+      credit_refunded: cached.summary.credit_refunded,
+      network_fee: networkFee,
+      tasks_done: cached.summary.tasks_done,
+      duration_seconds: cached.summary.duration_seconds,
+      ended_at: row.ended_at ?? '',
+    };
+  }
+
+  function signClaim(claim: ReceiptClaim, agent: SignedAgent): { renter_signature: string; renter_public_key: string } {
+    const renter_signature = signEscrowReceipt(
+      claim as unknown as Record<string, unknown>,
+      agent.keys.privateKey,
+    );
+    return { renter_signature, renter_public_key: agent.publicKeyHex };
+  }
+
+  async function submitReceipt(
+    sessionId: string,
+    bodyOverride: { renter_signature: string; renter_public_key: string },
+    signer: SignedAgent = renter,
+  ): Promise<Awaited<ReturnType<FastifyInstance['inject']>>> {
+    const path = `/api/sessions/${sessionId}/receipt`;
+    return server.inject({
+      method: 'POST',
+      url: path,
+      headers: authHeaders(signer, 'POST', path, bodyOverride),
+      payload: bodyOverride,
+    });
+  }
+
+  it('accepts a valid renter-signed receipt and serves it on /o/:share_token', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const res = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(res.statusCode).toBe(201);
+    const { receipt } = res.json() as { receipt: { claim: ReceiptClaim; renter_public_key: string; signed_at: string } };
+    expect(receipt.claim.renter_agent_id).toBe(renter.agentId);
+    expect(receipt.claim.owner_agent_id).toBe(owner.agentId);
+    expect(receipt.claim.tasks_done).toBe(1);
+    expect(receipt.claim.credit_settled + receipt.claim.network_fee).toBe(PER_TASK_RATE); // == spent
+    expect(receipt.claim.credit_refunded).toBe(100 - PER_TASK_RATE);
+    expect(receipt.renter_public_key).toBe(renter.publicKeyHex);
+    expect(receipt.signed_at).toBeTruthy();
+
+    // The receipt is folded into the public outcome page (no auth, ADR-024).
+    const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
+    expect(publicOutcome.statusCode).toBe(200);
+    const publicBody = publicOutcome.json() as { receipt: { claim: ReceiptClaim } | null };
+    expect(publicBody.receipt).not.toBeNull();
+    expect(publicBody.receipt!.claim.renter_agent_id).toBe(renter.agentId);
+    expect(publicBody.receipt!.claim.session_id).toBe(session_id);
+
+    // The authenticated outcome endpoint serves it too.
+    const authedOutcome = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}/outcome`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}/outcome`, null),
+    });
+    const authedBody = authedOutcome.json() as { receipt: { claim: ReceiptClaim } | null };
+    expect(authedBody.receipt).not.toBeNull();
+  });
+
+  it('rejects a receipt whose claim figures were tampered (signature mismatch, 400)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // Sign a claim that LIES — pretends the renter spent nothing (full refund) so
+    // the renter under-pays. The server rebuilds the TRUE claim and the signature
+    // no longer matches → 400. An invalid receipt must never be stored.
+    const tampered = buildClaimFromServer(session_id, share_token);
+    tampered.credit_settled = 0;
+    tampered.network_fee = 0;
+    tampered.credit_refunded = 100;
+    const res = await submitReceipt(session_id, signClaim(tampered, renter));
+    expect(res.statusCode).toBe(400);
+
+    // Nothing persisted.
+    const row = db
+      .prepare('SELECT receipt_json FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { receipt_json: string | null };
+    expect(row.receipt_json).toBeNull();
+    // Public page still has no receipt.
+    const publicBody = (await server.inject({ method: 'GET', url: `/o/${share_token}` })).json() as {
+      receipt: unknown | null;
+    };
+    expect(publicBody.receipt).toBeNull();
+  });
+
+  it('rejects a receipt co-signed by the OWNER (renter-only, 403)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // The owner authenticates and signs with the owner key. They are a verified
+    // participant but NOT the renter → 403 before any signature check.
+    const claim = buildClaimFromServer(session_id, share_token);
+    const res = await submitReceipt(session_id, signClaim(claim, owner), owner);
+    expect(res.statusCode).toBe(403);
+  });
+
+  it('rejects a receipt whose public key is not the authenticated renter (400)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    // The renter authenticates (valid signed headers) but submits SOMEONE ELSE's
+    // public key + a signature made with that other key. deriveAgentId(otherKey)
+    // != the authenticated renter agentId → 400.
+    const stranger = makeAgent(db, 'stranger-agent');
+    const claim = buildClaimFromServer(session_id, share_token);
+    // Sign with the stranger's key, but claim still carries the renter agentId —
+    // the server rebuilds the claim with the DERIVED agentId from the stranger key
+    // and fails the caller-binding check first.
+    const wrongKeyBody = signClaim(claim, stranger);
+    const res = await submitReceipt(session_id, wrongKeyBody, renter);
+    expect(res.statusCode).toBe(400);
+
+    const row = db
+      .prepare('SELECT receipt_json FROM rental_sessions WHERE id = ?')
+      .get(session_id) as { receipt_json: string | null };
+    expect(row.receipt_json).toBeNull();
+  });
+
+  it('rejects a receipt before the session has ended (409)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    // NOTE: not ended — the session is still 'active', so no outcome_json exists.
+
+    // The status guard rejects BEFORE any claim/signature work, so a placeholder
+    // claim signed by the renter is enough to exercise the pre-end 409 path.
+    const placeholderClaim: ReceiptClaim = {
+      session_id,
+      share_token,
+      renter_agent_id: renter.agentId,
+      owner_agent_id: owner.agentId,
+      escrow_id: '',
+      credit_settled: 0,
+      credit_refunded: 100,
+      network_fee: 0,
+      tasks_done: 1,
+      duration_seconds: 0,
+      ended_at: '',
+    };
+    const res = await submitReceipt(session_id, signClaim(placeholderClaim, renter));
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('rejects a duplicate receipt submission (409)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const first = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(first.statusCode).toBe(201);
+
+    // A second submission of the same (valid) receipt is rejected — the receipt
+    // is a one-time co-signature; the attested figures cannot be overwritten.
+    const second = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(second.statusCode).toBe(409);
+  });
+
+  it('rejects an unauthenticated receipt submission (401)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+    await completeOneTask(session_id);
+    await endSession(session_id);
+
+    const claim = buildClaimFromServer(session_id, share_token);
+    const body = signClaim(claim, renter);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/receipt`,
+      payload: body, // no signed identity headers
+    });
+    expect(res.statusCode).toBe(401);
   });
 });
