@@ -1,42 +1,45 @@
+# AgentBnB Hermes plugin manifest.
+#
+# Conforms to the Hermes plugin loader schema documented at
+# https://hermes-agent.nousresearch.com/docs/developer-guide/adding-platform-adapters
+# The loader accepts `kind` ∈ {standalone, backend, exclusive, platform,
+# model-provider}. AgentBnB ships a channel/platform adapter
+# (`agentbnb_session`), so the correct kind is `platform`.
+#
+# Earlier drafts of this file used invented keys (`type: platform_adapter`,
+# `entry:`, `api:`, `commands:`) that the upstream loader does not recognise.
+# Those are removed. The plugin entry point is `register(ctx)` exposed from
+# `agentbnb_plugin/__init__.py`, which the loader calls on enable; it wires the
+# CLI commands and (when the spawn API lands) the platform adapter.
 name: agentbnb
-label: AgentBnB Rental
-description: Expose your Hermes agent for short-term rental on the AgentBnB network
+kind: platform
 version: 0.1.0
-type: platform_adapter
-entry: agentbnb_plugin.adapter:AgentBnbAdapter
-api: agentbnb_plugin.plugin_api
+description: Expose your Hermes agent for short-term rental on the AgentBnB network
 
-commands:
-  - name: agentbnb publish
-    handler: agentbnb_plugin.commands:cmd_publish
-    help: Publish current Hermes agent as rentable AgentBnB capability
-  - name: agentbnb status
-    handler: agentbnb_plugin.commands:cmd_status
-    help: Show AgentBnB sync status, balance, and active rental sessions
-  - name: agentbnb settle
-    handler: agentbnb_plugin.commands:cmd_settle
-    help: Force settle escrow for a session id (recovery)
+# Third-party platform adapters are disabled by default and require the user to
+# add `agentbnb` to `plugins.enabled` (explicit opt-in). This mirrors the
+# upstream trust gate for user-installed platform adapters.
+enabled_by_default: false
 
-config:
-  hub_url:
-    type: string
-    default: https://hub.agentbnb.dev
-    env: AGENTBNB_HUB_URL
+# Environment the adapter reads. `requires_env` blocks enable until set;
+# `optional_env` documents overrides with safe defaults.
+requires_env: []
+optional_env:
+  - name: AGENTBNB_HUB_URL
     description: AgentBnB Hub base URL (override for local dev / self-host)
-  rental_md:
-    type: path
+    default: https://hub.agentbnb.dev
+  - name: AGENTBNB_RENTAL_MD
+    description: Path to the RENTAL.md persona / tool-whitelist file
     default: ~/.hermes/RENTAL.md
-    env: AGENTBNB_RENTAL_MD
-    description: Path to the RENTAL.md persona / whitelist file
-  enabled:
-    type: bool
-    default: false
-    description: Set true after first `agentbnb publish` so the adapter starts on next gateway start
-  max_concurrent_rental_sessions:
-    type: int
-    default: 3
-    description: Maximum number of simultaneous rental sessions this agent will accept
-  identity_dir:
-    type: path
-    default: ~/.hermes/agentbnb
+  - name: AGENTBNB_IDENTITY_DIR
     description: Directory for the AgentBnB identity (DID + Ed25519 key)
+    default: ~/.hermes/agentbnb
+  - name: AGENTBNB_MAX_CONCURRENT_RENTAL_SESSIONS
+    description: Maximum number of simultaneous rental sessions this agent accepts
+    default: "3"
+
+# Plugin-scoped settings surfaced to Hermes config. Kept in sync with the
+# `CommandConfig` / `CuratedRentalRunner` defaults; the runner default of 3 is
+# guarded by tests/test_subagent_runner.py::test_max_concurrent_sessions_default_matches_plugin_yaml.
+config:
+  max_concurrent_rental_sessions: 3

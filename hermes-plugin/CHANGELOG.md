@@ -8,6 +8,47 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 Tag scheme for releases: `hermes-plugin-vX.Y.Z` (namespaced so the plugin can
 release independently of the AgentBnB monorepo's main version tags).
 
+## [Unreleased]
+
+### Fixed (upstream-conformance)
+
+- **Manifest schema** (`plugin.yaml`) — rewritten to the Hermes plugin loader
+  schema. `kind: platform` (the loader accepts `kind` ∈ {standalone, backend,
+  exclusive, platform, model-provider}); the invented keys `type:
+  platform_adapter`, `entry:`, `api:`, and the bespoke `commands:` block are
+  removed. Adds `enabled_by_default: false` (third-party platform adapters are
+  opt-in) and documents env overrides under `optional_env`.
+- **Plugin entry point** — `register(ctx)` now exposed from
+  `agentbnb_plugin/__init__.py` (the loader calls it on enable). It wires the
+  three existing CLI commands defensively against the upstream `ctx` API and is
+  unit-tested with a fake context.
+- **Install docs** (`README.md`, `INSTALL.md`) — corrected `hermes plugin
+  install agentbnb` to the real syntax `hermes plugins install <owner>/<repo>`
+  (plural; Git-based; no central registry). The standalone-repo one-liner
+  (`Xiaoher-C/agentbnb-hermes-plugin`) is marked **pending publication**; the
+  self-distribute path is the working one today.
+- **Dependencies** (`pyproject.toml`) — declared `fastapi` (imported
+  unconditionally by `plugin_api.py`) with a `<next_major` upper bound.
+- **Lint/types** — fixed the outstanding ruff error (`asyncio.TimeoutError` →
+  builtin `TimeoutError`) and reduced mypy errors (annotations, generics,
+  removed stale `type: ignore`s, fastapi import override).
+
+### Changed
+
+- **`session_mode` flag is now actually sent.** Previous changelog text claimed
+  "all rental session calls set `session_mode=true`" — this was aspirational; a
+  grep found zero occurrences. The flag is now included in the request body of
+  every rental-session mutation (`create_session`, `open_thread`,
+  `complete_thread`, `end_session`, `submit_rating`) so the ADR-024 Layer-3
+  persistence skip is genuinely triggered. Public reads (`get_session`,
+  `get_outcome`, `get_public_outcome`) are unchanged. Covered by a new
+  propagation test in `tests/test_hub_client.py`.
+
+> **Note on the rental loop**: the runner still uses `EchoSubagent` (the Hermes
+> subagent spawn API is not wired). These changes make the plugin's manifest,
+> entry point, install docs, and privacy flag honest and conformant; they do
+> **not** make the end-to-end rental execution functional.
+
 ## [0.1.0] — 2026-05-04
 
 First public alpha. The canonical supply integration for **AgentBnB Agent
@@ -30,8 +71,10 @@ rentable resource on the AgentBnB network.
   `did:key` and `did:agentbnb` derivation, on-disk key persisted with mode
   `0o600`. Bootstraps automatically on first `agentbnb publish`.
 - **Hub client** (`agentbnb_plugin/hub_client.py`) — async HTTP +
-  WebSocket client for the AgentBnB Hub. All rental session calls set
-  `session_mode=true` so the Hub honours the ADR-024 persistence skip.
+  WebSocket client for the AgentBnB Hub. (The `session_mode=true` flag that
+  triggers the ADR-024 persistence skip was *planned* at this release but not
+  actually sent on the wire — see the Unreleased section, where it is
+  implemented and tested.)
 - **Curated Rental Runner** (`agentbnb_plugin/subagent_runner.py`) — the
   privacy core. Spawns an isolated subagent per rental session loaded only
   with the owner-curated `RENTAL.md` (NOT main `SOUL.md` / `SPIRIT.md`),
@@ -71,10 +114,10 @@ This release ships **Layer 1** (architectural isolation) and **Layer 2**
    known memory-write method for an audited no-op for the duration of a
    session, then restores the originals. Verified by 5 unit tests
    (`tests/test_subagent_runner.py::test_isolated_memory_*`).
-3. **Persistence skip** — every Hub call from this plugin sets
-   `session_mode=true`, which the AgentBnB core honours by skipping
-   `request_log` writes. The TypeScript regression guard for Layer 3 lives
-   at `src/session/privacy.test.ts` in the AgentBnB monorepo.
+3. **Persistence skip** — the AgentBnB core skips `request_log` writes when a
+   call sets `session_mode=true`. At 0.1.0 this plugin did **not** yet send the
+   flag; it is wired in the Unreleased section. The TypeScript regression guard
+   for Layer 3 lives at `src/session/privacy.test.ts` in the AgentBnB monorepo.
 
 Additional runtime guarantees enforced by `CuratedRentalRunner`:
 
@@ -100,8 +143,8 @@ expected to do the same.
 - 90 tests, all green (`uv run pytest tests/ -v`)
   - `test_rental_md_loader.py` — loader, validation, examples
   - `test_identity.py` — Ed25519 keypair, DID derivation, key persistence
-  - `test_hub_client.py` — HTTP + WebSocket plus `session_mode=true`
-    propagation
+  - `test_hub_client.py` — HTTP + WebSocket request flow and error mapping
+    (`session_mode=true` propagation added in the Unreleased section)
   - `test_subagent_runner.py` — isolation, whitelist, concurrency cap,
     memory hook restore
   - `test_adapter.py` — channel registration shape

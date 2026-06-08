@@ -66,14 +66,30 @@ describe('SessionEscrow', () => {
     expect(escrow.getRemainingBudget(escrowId)).toBe(0);
   });
 
-  it('settles escrow to provider', () => {
+  it('settles only the spent portion to provider and refunds the remainder (Issue #93)', () => {
     const escrowId = escrow.holdBudget('requester-1', 20, 'card-1');
+    expect(getBalance(db, 'requester-1')).toBe(80); // 100 - 20 held
     escrow.deductMessage(escrowId, 6);
     escrow.settle(escrowId, 'provider-1');
 
-    // Provider gets amount minus 5% network fee: 20 * 0.95 = 19
-    // Plus first-provider bonus (2.0x for provider #1): 19 + 19 = 38
+    // Provider is paid only the SPENT portion (6), not the full held budget (20).
+    // Network fee on spent: floor(6 * 0.05) = 0 → providerAmount = 6.
+    // Plus first-provider bonus (2.0x for provider #1): 6 + 6 = 12.
+    expect(getBalance(db, 'provider-1')).toBe(12);
+
+    // Renter is refunded the unspent remainder: 20 - 6 = 14.
+    // Balance: 80 (after hold) + 14 (refund) = 94.
+    expect(getBalance(db, 'requester-1')).toBe(94);
+  });
+
+  it('settles the full budget when entirely spent (equivalent to full settle)', () => {
+    const escrowId = escrow.holdBudget('requester-1', 20, 'card-1');
+    escrow.deductMessage(escrowId, 20);
+    escrow.settle(escrowId, 'provider-1');
+
+    // Full spend: provider gets 20 * 0.95 = 19, + 2.0x bonus = 38; no refund.
     expect(getBalance(db, 'provider-1')).toBe(38);
+    expect(getBalance(db, 'requester-1')).toBe(80); // 100 - 20 held, nothing refunded
   });
 
   it('refunds full budget when nothing spent', () => {

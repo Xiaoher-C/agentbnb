@@ -14,8 +14,13 @@ import type Database from 'better-sqlite3';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { sessionRoutesPlugin } from './session-routes.js';
 import { openDatabase } from './store.js';
+import { signRequest } from './identity-auth.js';
+import { generateKeyPair } from '../credit/signing.js';
+import { deriveAgentId } from '../identity/identity.js';
+import { createAgentRecord } from '../identity/agent-identity.js';
 
 async function buildServer(db: Database.Database): Promise<FastifyInstance> {
   const fastify = Fastify({ logger: false });
@@ -24,13 +29,95 @@ async function buildServer(db: Database.Database): Promise<FastifyInstance> {
   return fastify;
 }
 
+// ---------------------------------------------------------------------------
+// Signed-identity test fixtures (shared by the verified-participant suites)
+// ---------------------------------------------------------------------------
+
+interface SignedAgent {
+  keys: ReturnType<typeof generateKeyPair>;
+  publicKeyHex: string;
+  agentId: string; // bare 16-hex
+  displayName: string;
+}
+
+/** Generates an Ed25519 keypair and (optionally) registers it in the agents table. */
+function makeAgent(
+  db: Database.Database | null,
+  displayName: string,
+  registerAs?: { legacyOwner?: string },
+): SignedAgent {
+  const keys = generateKeyPair();
+  const publicKeyHex = keys.publicKey.toString('hex');
+  const agentId = deriveAgentId(publicKeyHex);
+  if (db) {
+    createAgentRecord(db, {
+      agent_id: agentId,
+      display_name: displayName,
+      public_key: publicKeyHex,
+      legacy_owner: registerAs?.legacyOwner ?? null,
+    });
+  }
+  return { keys, publicKeyHex, agentId, displayName };
+}
+
+/**
+ * Builds the signed identity headers for a request. The signed payload binds
+ * method + path + body, so callers must pass the EXACT path (including query
+ * string) and body that `server.inject` will send.
+ */
+function authHeaders(
+  agent: SignedAgent,
+  method: string,
+  path: string,
+  body: unknown | null,
+): Record<string, string> {
+  return signRequest(method, path, body, agent.keys.privateKey, agent.publicKeyHex);
+}
+
+/**
+ * Inserts a rental session row directly with caller-controlled participant
+ * DIDs. Used by the messages/files suites which still authenticate the legacy
+ * (spoofable) message/file routes via plain `x-agent-did` headers — those
+ * routes are out of the verified-participant T6 scope and remain on
+ * `requireParticipant`. Returns the new session id.
+ */
+function insertSessionRow(
+  db: Database.Database,
+  opts: { id: string; renter_did: string; owner_did: string; agent_id?: string },
+): string {
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO rental_sessions
+      (id, renter_did, owner_did, agent_id, card_id, status, escrow_id,
+       duration_min, budget_credits, spent_credits, current_mode,
+       created_at, started_at, ended_at, end_reason, outcome_json, share_token)
+    VALUES (?, ?, ?, ?, NULL, 'open', NULL, 60, 100, 0, 'direct', ?, ?, NULL, NULL, NULL, ?)
+  `).run(
+    opts.id,
+    opts.renter_did,
+    opts.owner_did,
+    opts.agent_id ?? 'agent-bgm',
+    now,
+    now,
+    `share-${opts.id}`,
+  );
+  return opts.id;
+}
+
 describe('session-routes — v10 rental session lifecycle', () => {
   let db: Database.Database;
   let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
 
   beforeEach(async () => {
     db = openDatabase(':memory:');
     server = await buildServer(db);
+    renter = makeAgent(db, 'renter-agent');
+    // Owner is registered with a legacy_owner display name; sessions store that
+    // display name as `owner_did` (the real-world capability-card owner string),
+    // so the verified-participant check must resolve it back to the owner agent.
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
   });
 
   afterEach(async () => {
@@ -38,43 +125,97 @@ describe('session-routes — v10 rental session lifecycle', () => {
     db.close();
   });
 
+  /**
+   * Creates a session signed as the renter. `renter_did` is derived from the
+   * signature (body value is ignored by the server); `owner_did` is stored as
+   * the owner's display name to exercise the §2.4 mapping.
+   */
+  async function createSession(
+    overrides: Partial<{ agent_id: string; duration_min: number; budget_credits: number; current_mode: string }> = {},
+  ): Promise<{ session_id: string; share_token: string }> {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: overrides.agent_id ?? 'agent-bgm',
+      duration_min: overrides.duration_min ?? 60,
+      budget_credits: overrides.budget_credits ?? 100,
+      ...(overrides.current_mode ? { current_mode: overrides.current_mode } : {}),
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json() as { session_id: string; share_token: string };
+  }
+
   it('creates a session and returns id + share_token + relay_url', async () => {
+    const body = {
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm',
+      duration_min: 60,
+      budget_credits: 100,
+    };
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
+    });
+
+    expect(res.statusCode).toBe(201);
+    const json = res.json() as { session_id: string; share_token: string; relay_url: string; status: string };
+    expect(json.session_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(json.share_token).toMatch(/^[0-9a-f-]{36}$/);
+    expect(json.relay_url).toBe('/ws');
+    expect(json.status).toBe('open');
+  });
+
+  it('rejects session creation without a verified identity (401)', async () => {
     const res = await server.inject({
       method: 'POST',
       url: '/api/sessions',
       payload: {
-        renter_did: 'did:key:renter',
-        owner_did: 'did:key:owner',
-        agent_id: 'agent-bgm',
-        duration_min: 60,
-        budget_credits: 100,
+        renter_did: 'did:key:renter', owner_did: owner.displayName,
+        agent_id: 'agent-bgm', duration_min: 60, budget_credits: 100,
       },
     });
-
-    expect(res.statusCode).toBe(201);
-    const body = res.json() as { session_id: string; share_token: string; relay_url: string; status: string };
-    expect(body.session_id).toMatch(/^[0-9a-f-]{36}$/);
-    expect(body.share_token).toMatch(/^[0-9a-f-]{36}$/);
-    expect(body.relay_url).toBe('/ws');
-    expect(body.status).toBe('open');
+    expect(res.statusCode).toBe(401);
   });
 
-  it('reads back a created session via GET /api/sessions/:id', async () => {
+  it('binds renter_did to the verified caller, ignoring a body-supplied renter_did', async () => {
+    const body = {
+      renter_did: 'did:key:IMPOSTER', // must be ignored
+      owner_did: owner.displayName,
+      agent_id: 'agent-bgm', duration_min: 60, budget_credits: 100,
+    };
     const create = await server.inject({
       method: 'POST',
       url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:r',
-        owner_did: 'did:key:o',
-        agent_id: 'agent-x',
-        duration_min: 30,
-        budget_credits: 50,
-        current_mode: 'proxy',
-      },
+      headers: authHeaders(renter, 'POST', '/api/sessions', body),
+      payload: body,
     });
     const { session_id } = create.json() as { session_id: string };
 
-    const read = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}` });
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}`, null),
+    });
+    const session = read.json() as { renter_did: string };
+    expect(session.renter_did).toBe(renter.agentId);
+    expect(session.renter_did).not.toBe('did:key:IMPOSTER');
+  });
+
+  it('reads back a created session via GET /api/sessions/:id (verified participant)', async () => {
+    const { session_id } = await createSession({ duration_min: 30, budget_credits: 50, current_mode: 'proxy' });
+
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}`, null),
+    });
     expect(read.statusCode).toBe(200);
     const body = read.json() as Record<string, unknown>;
     expect(body.id).toBe(session_id);
@@ -83,87 +224,124 @@ describe('session-routes — v10 rental session lifecycle', () => {
     expect(body.budget_credits).toBe(50);
     expect(body.current_mode).toBe('proxy');
     expect(body.participants).toEqual([
-      { did: 'did:key:r', role: 'renter_human' },
-      { did: 'did:key:o', role: 'rented_agent' },
+      { did: renter.agentId, role: 'renter_human' },
+      { did: owner.displayName, role: 'rented_agent' },
     ]);
     expect(body.threads).toEqual([]);
   });
 
-  it('returns 404 for unknown session', async () => {
-    const res = await server.inject({ method: 'GET', url: '/api/sessions/00000000-0000-0000-0000-000000000000' });
+  it('lets the OWNER read a session even though owner_did is a display name (§2.4 mapping)', async () => {
+    const { session_id } = await createSession();
+
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(owner, 'GET', `/api/sessions/${session_id}`, null),
+    });
+    expect(read.statusCode).toBe(200);
+    expect((read.json() as { id: string }).id).toBe(session_id);
+  });
+
+  it('rejects a non-participant reader with 403', async () => {
+    const { session_id } = await createSession();
+    const stranger = makeAgent(db, 'stranger-agent');
+
+    const read = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(stranger, 'GET', `/api/sessions/${session_id}`, null),
+    });
+    expect(read.statusCode).toBe(403);
+  });
+
+  it('rejects an unauthenticated read with 401', async () => {
+    const { session_id } = await createSession();
+    const read = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}` });
+    expect(read.statusCode).toBe(401);
+  });
+
+  it('returns 404 for unknown session when authenticated', async () => {
+    const missingId = '00000000-0000-0000-0000-000000000000';
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${missingId}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${missingId}`, null),
+    });
     expect(res.statusCode).toBe(404);
   });
 
   it('opens and completes a task thread, surfacing it in session reads', async () => {
-    const create = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:r', owner_did: 'did:key:o', agent_id: 'a',
-        duration_min: 60, budget_credits: 100,
-      },
-    });
-    const { session_id } = create.json() as { session_id: string };
+    const { session_id } = await createSession();
 
+    const threadBody = { title: '室內工作室 BGM', description: '3 個變奏，BPM 70' };
     const openThread = await server.inject({
       method: 'POST',
       url: `/api/sessions/${session_id}/threads`,
-      payload: { title: '室內工作室 BGM', description: '3 個變奏，BPM 70' },
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/threads`, threadBody),
+      payload: threadBody,
     });
     expect(openThread.statusCode).toBe(201);
     const { thread_id } = openThread.json() as { thread_id: string };
 
-    const beforeComplete = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}` });
+    const beforeComplete = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}`, null),
+    });
     const beforeBody = beforeComplete.json() as { threads: Array<{ id: string; status: string }> };
     expect(beforeBody.threads).toHaveLength(1);
     expect(beforeBody.threads[0].status).toBe('in_progress');
 
+    const completePath = `/api/sessions/${session_id}/threads/${thread_id}/complete`;
     const complete = await server.inject({
       method: 'POST',
-      url: `/api/sessions/${session_id}/threads/${thread_id}/complete`,
+      url: completePath,
+      headers: authHeaders(renter, 'POST', completePath, null),
     });
     expect(complete.statusCode).toBe(200);
 
-    const afterComplete = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}` });
+    const afterComplete = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${session_id}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${session_id}`, null),
+    });
     const afterBody = afterComplete.json() as { threads: Array<{ id: string; status: string; completed_at: string | null }> };
     expect(afterBody.threads[0].status).toBe('completed');
     expect(afterBody.threads[0].completed_at).toBeTruthy();
   });
 
   it('ends a session and produces an outcome page accessible via share_token (no auth)', async () => {
-    const create = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:r', owner_did: 'did:key:o', agent_id: 'a',
-        duration_min: 60, budget_credits: 100,
-      },
-    });
-    const { session_id, share_token } = create.json() as { session_id: string; share_token: string };
+    const { session_id, share_token } = await createSession();
 
     // Open + complete a thread so the outcome has a deliverable
+    const threadBody = { title: 'task 1' };
     const t = await server.inject({
       method: 'POST',
       url: `/api/sessions/${session_id}/threads`,
-      payload: { title: 'task 1' },
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/threads`, threadBody),
+      payload: threadBody,
     });
     const { thread_id } = t.json() as { thread_id: string };
+    const completePath = `/api/sessions/${session_id}/threads/${thread_id}/complete`;
     await server.inject({
       method: 'POST',
-      url: `/api/sessions/${session_id}/threads/${thread_id}/complete`,
+      url: completePath,
+      headers: authHeaders(renter, 'POST', completePath, null),
     });
 
+    const endBody = { end_reason: 'completed' };
     const end = await server.inject({
       method: 'POST',
       url: `/api/sessions/${session_id}/end`,
-      payload: { end_reason: 'completed' },
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/end`, endBody),
+      payload: endBody,
     });
     expect(end.statusCode).toBe(200);
-    const endBody = end.json() as { outcome: { summary: { tasks_done: number; credit_refunded: number } } };
-    expect(endBody.outcome.summary.tasks_done).toBe(1);
-    expect(endBody.outcome.summary.credit_refunded).toBe(100); // nothing spent yet
+    const outcome = end.json() as { outcome: { summary: { tasks_done: number; credit_refunded: number } } };
+    expect(outcome.outcome.summary.tasks_done).toBe(1);
+    expect(outcome.outcome.summary.credit_refunded).toBe(100); // nothing spent yet
 
-    // Public outcome read by share_token — NO auth required
+    // Public outcome read by share_token — NO auth required (BY DESIGN, ADR-024)
     const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
     expect(publicOutcome.statusCode).toBe(200);
     const publicBody = publicOutcome.json() as { share_token: string; threads: unknown[] };
@@ -172,45 +350,129 @@ describe('session-routes — v10 rental session lifecycle', () => {
   });
 
   it('rejects double end with 409', async () => {
-    const create = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:r', owner_did: 'did:key:o', agent_id: 'a',
-        duration_min: 60, budget_credits: 100,
-      },
-    });
-    const { session_id } = create.json() as { session_id: string };
+    const { session_id } = await createSession();
 
-    await server.inject({ method: 'POST', url: `/api/sessions/${session_id}/end`, payload: {} });
-    const second = await server.inject({ method: 'POST', url: `/api/sessions/${session_id}/end`, payload: {} });
+    const endPath = `/api/sessions/${session_id}/end`;
+    await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
+    const second = await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
     expect(second.statusCode).toBe(409);
   });
 
-  it('accepts a renter rating after session ends', async () => {
-    const create = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:r', owner_did: 'did:key:o', agent_id: 'agent-bgm',
-        duration_min: 60, budget_credits: 100,
-      },
+  it('accepts a renter rating after session ends and binds rater_did to the caller', async () => {
+    const { session_id } = await createSession();
+    const endPath = `/api/sessions/${session_id}/end`;
+    await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
     });
-    const { session_id } = create.json() as { session_id: string };
-    await server.inject({ method: 'POST', url: `/api/sessions/${session_id}/end`, payload: {} });
 
+    const ratePath = `/api/sessions/${session_id}/rating`;
+    // Body carries a spoofed rater_did that must be ignored.
+    const rateBody = { rater_did: 'did:key:SOMEONE_ELSE', stars: 4, comment: '不錯' };
     const rate = await server.inject({
       method: 'POST',
-      url: `/api/sessions/${session_id}/rating`,
-      payload: { rater_did: 'did:key:r', stars: 4, comment: '不錯' },
+      url: ratePath,
+      headers: authHeaders(renter, 'POST', ratePath, rateBody),
+      payload: rateBody,
     });
     expect(rate.statusCode).toBe(201);
 
-    const outcome = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}/outcome` });
-    expect(outcome.statusCode).toBe(200);
-    // Outcome was persisted at end; rating came after — re-build path picks it up
-    // via the unpersisted-outcome fall-through. For the persisted case we'd need
-    // to re-end or expose a refresh. v10 acceptable.
+    // The persisted rating must be attributed to the verified renter, never the
+    // body-supplied value (§2.5 rating-spoofing fix).
+    const stored = db
+      .prepare('SELECT rater_did FROM rental_ratings WHERE session_id = ?')
+      .get(session_id) as { rater_did: string } | undefined;
+    expect(stored?.rater_did).toBe(renter.agentId);
+    expect(stored?.rater_did).not.toBe('did:key:SOMEONE_ELSE');
+  });
+
+  it('rejects a rating from the OWNER (renter-only, 403)', async () => {
+    const { session_id } = await createSession();
+    const endPath = `/api/sessions/${session_id}/end`;
+    await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
+
+    const ratePath = `/api/sessions/${session_id}/rating`;
+    const rateBody = { stars: 5 };
+    const rate = await server.inject({
+      method: 'POST',
+      url: ratePath,
+      headers: authHeaders(owner, 'POST', ratePath, rateBody),
+      payload: rateBody,
+    });
+    expect(rate.statusCode).toBe(403);
+  });
+
+  it('scopes thread-complete to its own session (cross-session bug fix)', async () => {
+    // Session A owns the thread.
+    const a = await createSession();
+    const threadBody = { title: 'A task' };
+    const open = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${a.session_id}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${a.session_id}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = open.json() as { thread_id: string };
+
+    // Session B is a second, unrelated session of the same renter.
+    const b = await createSession();
+
+    // Completing A's thread via session B's route must 404 — the thread is not
+    // in session B (previously this leaked across sessions, inflating tasks_done).
+    const wrongPath = `/api/sessions/${b.session_id}/threads/${thread_id}/complete`;
+    const wrong = await server.inject({
+      method: 'POST',
+      url: wrongPath,
+      headers: authHeaders(renter, 'POST', wrongPath, null),
+    });
+    expect(wrong.statusCode).toBe(404);
+
+    // The thread must still be in_progress.
+    const readA = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${a.session_id}`,
+      headers: authHeaders(renter, 'GET', `/api/sessions/${a.session_id}`, null),
+    });
+    const threadsA = (readA.json() as { threads: Array<{ id: string; status: string }> }).threads;
+    expect(threadsA[0].status).toBe('in_progress');
+
+    // Completing via the correct session route succeeds.
+    const rightPath = `/api/sessions/${a.session_id}/threads/${thread_id}/complete`;
+    const right = await server.inject({
+      method: 'POST',
+      url: rightPath,
+      headers: authHeaders(renter, 'POST', rightPath, null),
+    });
+    expect(right.statusCode).toBe(200);
+  });
+
+  it('rejects an unauthenticated outcome read (401) but serves a verified participant', async () => {
+    const { session_id } = await createSession();
+    const endPath = `/api/sessions/${session_id}/end`;
+    await server.inject({
+      method: 'POST', url: endPath,
+      headers: authHeaders(renter, 'POST', endPath, {}), payload: {},
+    });
+
+    const unauth = await server.inject({ method: 'GET', url: `/api/sessions/${session_id}/outcome` });
+    expect(unauth.statusCode).toBe(401);
+
+    const outcomePath = `/api/sessions/${session_id}/outcome`;
+    const ok = await server.inject({
+      method: 'GET',
+      url: outcomePath,
+      headers: authHeaders(owner, 'GET', outcomePath, null),
+    });
+    expect(ok.statusCode).toBe(200);
   });
 
   it('returns 404 for unknown share_token', async () => {
@@ -241,18 +503,14 @@ describe('session-routes — paginated messages', () => {
   });
 
   async function createSession(): Promise<string> {
-    const res = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:renter',
-        owner_did: 'did:key:owner',
-        agent_id: 'agent-bgm',
-        duration_min: 60,
-        budget_credits: 100,
-      },
+    // Direct insert keeps `renter_did`/`owner_did` as the literal DIDs the
+    // legacy message routes authenticate against (`x-agent-did`). The verified
+    // create endpoint would otherwise rewrite renter_did to a 16-hex agentId.
+    return insertSessionRow(db, {
+      id: randomUUID(),
+      renter_did: 'did:key:renter',
+      owner_did: 'did:key:owner',
     });
-    return (res.json() as { session_id: string }).session_id;
   }
 
   function insertMessages(sessionId: string, count: number): void {
@@ -605,18 +863,13 @@ describe('session-routes — file upload + download', () => {
   });
 
   async function createSession(): Promise<string> {
-    const res = await server.inject({
-      method: 'POST',
-      url: '/api/sessions',
-      payload: {
-        renter_did: 'did:key:renter',
-        owner_did: 'did:key:owner',
-        agent_id: 'agent-bgm',
-        duration_min: 60,
-        budget_credits: 100,
-      },
+    // Direct insert — file routes still authenticate via plain `x-agent-did`
+    // (`requireParticipant`), so participants must be the literal DIDs.
+    return insertSessionRow(db, {
+      id: randomUUID(),
+      renter_did: 'did:key:renter',
+      owner_did: 'did:key:owner',
     });
-    return (res.json() as { session_id: string }).session_id;
   }
 
   function buildMultipart(filename: string, content: Buffer | string, mimeType = 'text/plain'): {

@@ -38,8 +38,12 @@ prep, not substrate gaps.
 - [x] Hermes plugin polish complete — install path + RENTAL.md archetypes +
   supply outreach collateral (PRs #74, #76, #77)
 - [ ] First dogfood Outcome Page at `/o/:share_token` (Cheng Wen × Hannah)
-- [ ] Founding Provider supply onboarding kickoff (≥ 5 mature agents on `/discover`)
-- [ ] Hermes upstream PR submission against `nousresearch/hermes-agent`
+- [ ] Single-operator real-money WTP test — recruit ONE non-founder warm
+  operator and put a real Stripe/Gumroad link in front of their own audience
+  (replaces the 5-mature-agent supply cohort, which cannot run; see
+  [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) §3)
+- [ ] Hermes plugin published as a standalone repo with upstream-conformant
+  manifest (upstream PR retired — REPOSITION-DECISION.md §7)
 
 ---
 
@@ -60,22 +64,29 @@ PR submission status, branding deliverables).
 
 ---
 
-## 1. Discovery surface — at least 5 real mature agents listed
+## 1. Demand gate — single-operator real-money WTP test
 
-The Maturity Evidence framing is broken if `/discover` is empty or shows only
-test fixtures. We need real provider agents with at least some of the
-[Maturity Evidence](adr/022-agent-maturity-rental.md#maturity-evidence)
-categories populated (sessions completed, repeat renters, artifact examples,
-verified tools, response reliability, renter rating).
+> **Superseded 2026-06-07.** The original gate here was "≥ 5 real mature agents
+> on `/discover`" (Founding Providers cohort). That cohort cannot run — there is
+> one warm operator, onboarding is broken, and the money path is broken. It is
+> replaced by a single-operator real-money willingness-to-pay test per
+> [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) §3.
+> No direction build may start until this gate passes.
 
-- [ ] **Status**: `/discover` shows ≥ 5 mature agents
-  - **What**: at least five distinct, publicly-listed agents on the live Hub,
-    each with non-zero Maturity Evidence (≥ 1 completed session OR ≥ 1
-    artifact example OR ≥ 1 verified tool)
-  - **How**: load `https://agentbnb.dev/hub/discover` in a browser; count
-    distinct owner DIDs; click each card and confirm the Agent Profile page
-    shows real evidence, not placeholders
-  - **Owner**: Cheng Wen + community (Founding Providers cohort)
+The Maturity Evidence framing is meaningless without real recurring paid demand.
+The prior "a session happened / would you do it again?" bar produces a
+false-positive on the exact axis (recurring paid WTP) that needs falsifying.
+
+- [ ] **Status**: one non-founder operator put real money down from their own
+    audience
+  - **What**: recruit ONE warm non-founder operator; put a real Stripe/Gumroad
+    link (out-of-band billing, never touching the credit ledger) in front of
+    that operator's own audience; confirm at least one real paid transaction
+    that is recurring-intent, not novelty
+  - **How**: founder-falsifiability first step — reply to the two live warm
+    leads within 7 days (if Cheng Wen will not send those replies, that
+    unwillingness IS the NO-GO; see REPOSITION-DECISION.md §3)
+  - **Owner**: Cheng Wen
   - **Severity**: block
 
 - [ ] **Status**: no agent collapsed to a single "Maturity Score" number
@@ -230,14 +241,20 @@ the OpenClaw legacy path works.
   - **Owner**: automation
   - **Severity**: block
 
-- [ ] **Status**: PR to `nousresearch/hermes-agent` submitted
-  - **What**: a public PR exists in the upstream repo proposing
-    `agentbnb-plugin` registration; PR URL captured below
-  - **How**: open PR via `gh pr create --repo nousresearch/hermes-agent`
-    after pushing the plugin to a public fork; record PR URL
+- [ ] **Status**: hermes plugin published as a standalone repo with an
+    upstream-conformant manifest
+  - **What**: publish `hermes-plugin/` as its own standalone repo whose
+    `plugin.yaml` matches the upstream schema (`kind: platform`, `register(ctx)`
+    entrypoint) and whose install path is `hermes plugins install owner/repo`.
+    The upstream PR plan is **retired** — an in-tree PR against
+    `nousresearch/hermes-agent` would be closed within 24h (TaskMarket PR #1581
+    precedent; CONTRIBUTING.md routes integrations out-of-tree). See
+    [`docs/maintenance/2026-06-07-reposition/REPOSITION-DECISION.md`](maintenance/2026-06-07-reposition/REPOSITION-DECISION.md) §7.
+  - **How**: confirm `plugin.yaml` uses `kind: platform` + `register(ctx)`;
+    confirm docs use `hermes plugins install owner/repo` (not the invented
+    `hermes plugin install agentbnb`)
   - **Owner**: Cheng Wen
-  - **PR URL**: `_______________________________` (fill in before launch)
-  - **Severity**: block
+  - **Severity**: warn
 
 - [x] **Status**: example `RENTAL.md` ships with plugin
   - **What**: `hermes-plugin/examples/RENTAL.md` is a real, copy-pastable

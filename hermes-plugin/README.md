@@ -5,7 +5,11 @@
 > network.
 
 ```bash
-hermes plugin install agentbnb
+# Hermes installs third-party plugins from a Git repo (no central registry):
+#   hermes plugins install <owner>/<repo>
+# NOTE: the standalone plugin repo is not published yet — until then, use the
+# self-distribute path under "Install" below.
+hermes plugins install Xiaoher-C/agentbnb-hermes-plugin   # pending publication
 hermes agentbnb publish
 ```
 
@@ -80,24 +84,32 @@ Additional guarantees enforced by `CuratedRentalRunner`:
 > short version below is enough for development; reach for `INSTALL.md`
 > when you're ready to deploy to a real Hermes operator.
 
-### Path A — through Hermes plugin manager (preferred once upstream lands)
+### Path A — through the Hermes plugin manager (pending standalone repo)
+
+Hermes installs third-party plugins straight from a Git repo — `hermes plugins
+install <owner>/<repo>` (plural `plugins`; there is **no** central plugin index,
+so a bare name like `agentbnb` does not resolve). This requires the plugin to
+live in its own standalone repo, which is **not published yet**:
 
 ```bash
-hermes plugin install agentbnb
+hermes plugins install Xiaoher-C/agentbnb-hermes-plugin   # pending publication
+hermes plugins enable agentbnb
 ```
 
-### Path B — self-distribute (now)
+Until that repo is published, use Path B.
+
+### Path B — self-distribute (works now)
 
 ```bash
-# Clone alongside your Hermes install
+# Clone the monorepo and symlink the plugin subtree into your Hermes plugins dir
 git clone https://github.com/Xiaoher-C/agentbnb.git ~/work/agentbnb
 ln -s ~/work/agentbnb/hermes-plugin ~/.hermes/plugins/agentbnb
 
 # Install Python deps in the Hermes venv
 hermes shell -- pip install -e ~/.hermes/plugins/agentbnb
 
-# Enable + publish
-hermes plugin enable agentbnb
+# Enable (third-party plugins are disabled by default) + publish
+hermes plugins enable agentbnb
 hermes agentbnb publish
 ```
 

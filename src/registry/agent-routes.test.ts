@@ -17,8 +17,32 @@ import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { agentRoutesPlugin } from './agent-routes.js';
 import { sessionRoutesPlugin } from './session-routes.js';
+import { signRequest } from './identity-auth.js';
 import { openDatabase, insertCard } from './store.js';
+import { generateKeyPair } from '../credit/signing.js';
+import { deriveAgentId } from '../identity/identity.js';
+import { createAgentRecord } from '../identity/agent-identity.js';
 import type { CapabilityCard } from '../types/index.js';
+
+interface TestAgent {
+  keys: ReturnType<typeof generateKeyPair>;
+  publicKeyHex: string;
+  agentId: string;
+}
+
+/** Generates + registers a signed agent and returns its keys + canonical id. */
+function makeSignedAgent(db: Database.Database, displayName: string): TestAgent {
+  const keys = generateKeyPair();
+  const publicKeyHex = keys.publicKey.toString('hex');
+  const agentId = deriveAgentId(publicKeyHex);
+  createAgentRecord(db, { agent_id: agentId, display_name: displayName, public_key: publicKeyHex });
+  return { keys, publicKeyHex, agentId };
+}
+
+/** Signed identity headers for a request whose body matches `body`. */
+function authHeaders(agent: TestAgent, method: string, path: string, body: unknown | null): Record<string, string> {
+  return signRequest(method, path, body, agent.keys.privateKey, agent.publicKeyHex);
+}
 
 interface MaturityEvidenceResponse {
   agent_id: string;
@@ -124,64 +148,87 @@ describe('agent-routes — v10 Maturity Evidence', () => {
   it('counts ended sessions, completed threads, repeat renters, and ratings', async () => {
     insertCard(db, makeCard('agent-bgm'));
 
+    // Each logical renter is a distinct signed agent — `renter_did` is now
+    // derived from the verified signature (§2.5), so repeat-renter counts are
+    // driven by reusing the same agent across sessions.
+    const renterAgents = new Map<string, TestAgent>();
+    const renterAgent = (label: string): TestAgent => {
+      const existing = renterAgents.get(label);
+      if (existing) return existing;
+      const agent = makeSignedAgent(db, label);
+      renterAgents.set(label, agent);
+      return agent;
+    };
+
     // Helper — open + end a session for a given renter
     const runSession = async (
-      renter: string,
+      renterLabel: string,
       opts: { addThread?: boolean; complete?: boolean; rate?: number } = {},
     ): Promise<{ session_id: string; share_token: string }> => {
+      const renter = renterAgent(renterLabel);
+      const createBody = {
+        owner_did: 'did:key:owner',
+        agent_id: 'agent-bgm',
+        duration_min: 60,
+        budget_credits: 100,
+      };
       const create = await server.inject({
         method: 'POST',
         url: '/api/sessions',
-        payload: {
-          renter_did: renter,
-          owner_did: 'did:key:owner',
-          agent_id: 'agent-bgm',
-          duration_min: 60,
-          budget_credits: 100,
-        },
+        headers: authHeaders(renter, 'POST', '/api/sessions', createBody),
+        payload: createBody,
       });
       const created = create.json() as { session_id: string; share_token: string };
 
       if (opts.addThread) {
+        const threadBody = { title: 'task' };
         const t = await server.inject({
           method: 'POST',
           url: `/api/sessions/${created.session_id}/threads`,
-          payload: { title: 'task' },
+          headers: authHeaders(renter, 'POST', `/api/sessions/${created.session_id}/threads`, threadBody),
+          payload: threadBody,
         });
         const { thread_id } = t.json() as { thread_id: string };
         if (opts.complete) {
+          const completePath = `/api/sessions/${created.session_id}/threads/${thread_id}/complete`;
           await server.inject({
             method: 'POST',
-            url: `/api/sessions/${created.session_id}/threads/${thread_id}/complete`,
+            url: completePath,
+            headers: authHeaders(renter, 'POST', completePath, null),
           });
         }
       }
 
+      const endBody = { end_reason: 'completed' };
       await server.inject({
         method: 'POST',
         url: `/api/sessions/${created.session_id}/end`,
-        payload: { end_reason: 'completed' },
+        headers: authHeaders(renter, 'POST', `/api/sessions/${created.session_id}/end`, endBody),
+        payload: endBody,
       });
 
       if (opts.rate !== undefined) {
+        const ratePath = `/api/sessions/${created.session_id}/rating`;
+        const rateBody = { stars: opts.rate };
         await server.inject({
           method: 'POST',
-          url: `/api/sessions/${created.session_id}/rating`,
-          payload: { rater_did: renter, stars: opts.rate },
+          url: ratePath,
+          headers: authHeaders(renter, 'POST', ratePath, rateBody),
+          payload: rateBody,
         });
       }
 
       return created;
     };
 
-    // 5 sessions total: 3 from did:key:r1 (repeat renter), 2 from did:key:r2
+    // 5 sessions total: 3 from r1 (repeat renter), 2 from r2
     // 3 of them produce a completed thread → completed_tasks = 3
     // 2 ratings: 4 + 5 → avg = 4.5, count = 2
-    await runSession('did:key:r1', { addThread: true, complete: true, rate: 4 });
-    await runSession('did:key:r1', { addThread: true, complete: true });
-    await runSession('did:key:r1');
-    await runSession('did:key:r2', { addThread: true, complete: true, rate: 5 });
-    await runSession('did:key:r2');
+    await runSession('r1', { addThread: true, complete: true, rate: 4 });
+    await runSession('r1', { addThread: true, complete: true });
+    await runSession('r1');
+    await runSession('r2', { addThread: true, complete: true, rate: 5 });
+    await runSession('r2');
 
     const res = await server.inject({
       method: 'GET',

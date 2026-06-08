@@ -55,7 +55,7 @@ async def get_status() -> dict[str, Any]:
 
     try:
         async with HubClient(cfg.hub_url, identity) as client:
-            me = await client._request(  # type: ignore[attr-defined]
+            me = await client._request(
                 "GET", "/me", body=None, expect_status=200
             )
         out["balance"] = me.get("balance")
@@ -87,7 +87,7 @@ async def test_connection() -> dict[str, Any]:
 
     try:
         async with HubClient(cfg.hub_url, identity) as client:
-            await client._request(  # type: ignore[attr-defined]
+            await client._request(
                 "GET", "/health", body=None, expect_status=200
             )
     except HubClientError as exc:

@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { holdEscrow, settleEscrow, releaseEscrow } from '../credit/escrow.js';
+import { holdEscrow, settleEscrowPartial, releaseEscrow } from '../credit/escrow.js';
 import type { SessionPricingModel } from './session-types.js';
 
 /**
@@ -42,14 +42,34 @@ export class SessionEscrow {
   }
 
   /**
-   * Settle the session escrow. Pays the provider the actual cost and
-   * refunds the remainder to the requester.
+   * Settle the session escrow. Pays the provider the actual cost (spent portion
+   * net of the network fee) and refunds the unspent remainder to the requester.
+   *
+   * Issue #93 fix: previously this settled the renter's ENTIRE held budget to the
+   * provider whenever `spent > 0`, contradicting the documented behaviour. It now
+   * routes through {@link settleEscrowPartial} so the spent/refund split is honoured.
+   *
+   * @param escrowId - The escrow ID to settle.
+   * @param providerOwner - Agent identifier who receives the spent credits.
    */
   settle(escrowId: string, providerOwner: string): void {
     const t = this.tracking.get(escrowId);
     if (!t) {
-      // No tracking — settle full amount
-      settleEscrow(this.creditDb, escrowId, providerOwner);
+      // No tracking (e.g. process restart lost in-memory state) — refund in full
+      // rather than over-pay the provider. The REST lifecycle persists spend in
+      // the DB and is the canonical money path; this in-memory wrapper must never
+      // settle more than it can prove was spent.
+      //
+      // MONEY OUTCOME: provider receives 0, renter is refunded the full budget.
+      // This is the safe default (never over-pay), but it under-pays the provider
+      // for any work whose spend was only tracked in memory. Surface it loudly so
+      // a lost-tracking event is never silently misread as a correct settlement.
+      console.warn(
+        `[agentbnb] SessionEscrow.settle: no in-memory tracking for escrow ${escrowId} ` +
+          `(provider ${providerOwner}) — refunding renter in full, provider paid 0. ` +
+          `Lost tracking likely from a process restart; reconcile via the REST spend ledger.`,
+      );
+      releaseEscrow(this.creditDb, escrowId);
       return;
     }
 
@@ -57,8 +77,8 @@ export class SessionEscrow {
       // Nothing spent — full refund
       releaseEscrow(this.creditDb, escrowId);
     } else {
-      // Settle the full escrow to provider (existing escrow settles full amount)
-      settleEscrow(this.creditDb, escrowId, providerOwner);
+      // Settle only the spent portion; refund the remainder to the requester.
+      settleEscrowPartial(this.creditDb, escrowId, providerOwner, t.spent);
     }
     this.tracking.delete(escrowId);
   }

@@ -295,7 +295,7 @@ class AgentBnbAdapter:
                 await asyncio.wait_for(self._stopped.wait(), timeout=backoff)
                 # ``stopped`` triggered during wait — exit loop.
                 break
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             backoff = min(backoff * _BACKOFF_MULTIPLIER, _MAX_BACKOFF_S)
 
