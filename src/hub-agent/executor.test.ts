@@ -254,9 +254,10 @@ describe('HubAgentExecutor', () => {
 
       expect(result.success).toBe(false);
 
-      // Voucher used for hold (5 <= 50), release refunds to balance: 100 + 5 = 105
+      // Voucher used for hold (5 <= 50); release refunds to the voucher headroom,
+      // NOT spendable balance, so balance is unchanged at 100 (Gap #1).
       const balanceAfter = getBalance(creditDb, 'requester-owner');
-      expect(balanceAfter).toBe(105);
+      expect(balanceAfter).toBe(100);
     });
 
     it('skips escrow when no requesterOwner provided', async () => {

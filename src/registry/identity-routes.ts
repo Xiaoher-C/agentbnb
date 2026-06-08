@@ -19,6 +19,12 @@ import {
   deriveAgentId as deriveHubAgentId,
 } from './hub-identities.js';
 import { tryVerifyIdentity } from './identity-auth.js';
+import { grantBootstrapOnce } from '../credit/bootstrap-grant.js';
+// Bare 16-hex agentId derivation — the SAME function `tryVerifyIdentity` and the
+// rental escrow path use to key the credit ledger. We must fund the renter under
+// this exact form (NOT the Hub `agent-<hex>` form) so the balance the on-ramp
+// grants is the balance `holdEscrow(creditDb, auth.agentId, …)` later looks up.
+import { deriveAgentId as deriveCreditOwnerId } from '../identity/identity.js';
 
 /** Options for identityRoutesPlugin. */
 export interface IdentityRoutesOptions {
@@ -214,10 +220,39 @@ export async function identityRoutesPlugin(
       display_name: body.display_name,
     });
 
+    // Renter credit on-ramp (renter-experience B3): a brand-new Hub identity
+    // otherwise has zero credits and no UI path to acquire any, so the rental
+    // funnel dead-ends at the first `holdEscrow`. Fund the new identity with the
+    // standard one-time bootstrap grant here, reusing the existing economics —
+    // `grantBootstrapOnce` calls `bootstrapAgent` (balance + demand voucher) and
+    // dedups by Ed25519 public key via the shared `credit_grants` table. It is
+    // idempotent per pubkey and the route is IP rate-limited (5/min above), so
+    // this respects the existing Sybil protections. When `creditDb` is absent
+    // (legacy embeddings / some tests) we skip funding and registration still
+    // succeeds — the identity simply starts unfunded as before.
+    let granted = 0;
+    if (creditDb) {
+      try {
+        // Fund under the BARE canonical agentId (the ledger key the rental escrow
+        // path resolves to), not the Hub `agent-<hex>` form that
+        // `registerHubIdentity` returns — otherwise the grant lands under a key
+        // `holdEscrow` never reads and the funnel still 402s (§2.4 DID mapping).
+        const creditOwnerId = deriveCreditOwnerId(body.public_key);
+        const result = grantBootstrapOnce(creditDb, body.public_key, creditOwnerId);
+        granted = result.granted;
+      } catch (err) {
+        // Funding is best-effort: a grant failure must never block account
+        // creation. The user can still acquire credits via the explicit grant
+        // route. Log and continue with the identity intact.
+        request.log.warn({ err, agent_id: identity.agent_id }, 'bootstrap grant on register failed');
+      }
+    }
+
     return reply.code(201).send({
       agent_id: identity.agent_id,
       did: `did:agentbnb:${identity.agent_id}`,
       created_at: identity.created_at,
+      credits_granted: granted,
     });
   });
 

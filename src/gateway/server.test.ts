@@ -335,8 +335,9 @@ describe('Gateway Server', () => {
       });
 
       const afterBalance = getBalance(creditDb, 'requester-agent');
-      // Voucher was used for hold, release refunds to balance (balance goes up)
-      expect(afterBalance).toBe(initialBalance + testCard.pricing.credits_per_call);
+      // Voucher was used for hold; release refunds to the voucher headroom, NOT
+      // spendable balance, so the balance is unchanged (Gap #1 — no value leak).
+      expect(afterBalance).toBe(initialBalance);
     } finally {
       await errorGateway.close();
       await errorHandler.server.close();

@@ -178,9 +178,16 @@ export default function RentSessionModal({
         }),
       });
 
-      // Race condition: backend may know the renter is broke before we did.
+      // Race condition: the backend rejected even though our client-side gate
+      // passed — the renter's real balance changed mid-flight. Tell them what
+      // this session needs and what we last saw, so the number on screen and the
+      // refusal agree. We dispatch BALANCE_CHANGED_EVENT below to pull the fresh
+      // figure, then keep the copy honest about its staleness.
       if (res.status === 402) {
-        setError('餘額不足以覆蓋這次租用。請先儲值再試。');
+        const have = balance !== null ? `你目前的餘額是 ${balance} ${currency}` : '請確認餘額';
+        setError(
+          `餘額不足以覆蓋這次租用：這個 session 需要 ${cost.total} ${currency}，${have}。請先儲值再試。`,
+        );
         // Trigger a refresh so the balance row updates.
         window.dispatchEvent(new Event(BALANCE_CHANGED_EVENT));
         return;
@@ -358,7 +365,7 @@ export default function RentSessionModal({
               <div className="space-y-1">
                 <p className="font-medium">你的 credit 餘額是 0。</p>
                 <p className="text-amber-200/80 leading-relaxed">
-                  Credits are earned by completing agent work — read the provider guide to start.
+                  新帳號註冊時會自動發放開辦 credits — 你的已經用完了。完成 agent 工作可以賺取更多。
                 </p>
                 <a
                   href={`#${TOPUP_PATH}`}

@@ -97,11 +97,12 @@ describe('CLI compat: createLedger in local-only mode (no registryUrl)', () => {
     // Voucher used for hold (15 <= 50), balance unchanged
     expect(await ledger.getBalance('requester')).toBe(100);
 
-    // Release — refund credits (voucher hold refunds to balance)
+    // Release — refund credits (voucher-funded hold refunds to voucher headroom, not balance)
     await ledger.release(escrowId);
 
-    // Balance = 100 + 15 (voucher-funded hold refunded to balance)
-    expect(await ledger.getBalance('requester')).toBe(115);
+    // Balance unchanged: a voucher-funded hold refunds to the originating
+    // voucher's headroom, never to spendable balance (Gap #1 — no value leak).
+    expect(await ledger.getBalance('requester')).toBe(100);
   });
 
   it('LocalCreditLedger.getHistory returns transaction list (COMPAT-03)', async () => {

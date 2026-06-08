@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type Database from 'better-sqlite3';
 import { holdEscrow, settleEscrow, releaseEscrow, getEscrowStatus } from '../credit/escrow.js';
-import { bootstrapAgent, getBalance, getTransactions, migrateOwner } from '../credit/ledger.js';
+import { getBalance, getTransactions, migrateOwner } from '../credit/ledger.js';
+import { grantBootstrapOnce, ensureCreditGrantsTable } from '../credit/bootstrap-grant.js';
 import { AgentBnBError } from '../types/index.js';
 import { identityAuthPlugin } from './identity-auth.js';
 import { initFreeTierTable } from './free-tier.js';
@@ -42,18 +43,10 @@ export async function creditRoutesPlugin(
 ): Promise<void> {
   const { creditDb } = options;
 
-  // Create grant deduplication table keyed by Ed25519 public key
-  creditDb.exec(`
-    CREATE TABLE IF NOT EXISTS credit_grants (
-      public_key TEXT PRIMARY KEY,
-      granted_at TEXT NOT NULL,
-      owner TEXT
-    )
-  `);
-  // Add owner column if missing (migration for existing tables)
-  try {
-    creditDb.exec('ALTER TABLE credit_grants ADD COLUMN owner TEXT');
-  } catch { /* column already exists */ }
+  // Create the grant deduplication table keyed by Ed25519 public key. Shared
+  // with the renter on-ramp at signup (`src/credit/bootstrap-grant.ts`), which
+  // also creates it lazily — the schema lives in one place to avoid drift.
+  ensureCreditGrantsTable(creditDb);
 
   // Initialize free-tier usage tracking table
   initFreeTierTable(creditDb);
@@ -395,36 +388,22 @@ export async function creditRoutesPlugin(
     }, async (request: FastifyRequest, reply: FastifyReply) => {
       const body = request.body as Record<string, unknown>;
       const owner = typeof body.owner === 'string' ? body.owner.trim() : '';
-      const amount = typeof body.amount === 'number' ? body.amount : 50;
+      const amount = typeof body.amount === 'number' ? body.amount : undefined;
       const publicKey = request.agentPublicKey;
 
       if (!owner) {
         return reply.code(400).send({ error: 'owner is required' });
       }
 
-      // Check for existing grant using public key as dedup key
-      const existing = creditDb
-        .prepare('SELECT public_key, owner FROM credit_grants WHERE public_key = ?')
-        .get(publicKey) as { public_key: string; owner: string | null } | undefined;
-
-      if (existing) {
-        // Auto-rename: if owner changed since original grant, migrate credits
-        if (existing.owner && existing.owner !== owner) {
-          migrateOwner(creditDb, existing.owner, owner);
-          creditDb.prepare('UPDATE credit_grants SET owner = ? WHERE public_key = ?').run(owner, publicKey);
-          return reply.send({ ok: true, granted: 0, reason: 'renamed', from: existing.owner, to: owner });
-        }
-        return reply.send({ ok: true, granted: 0, reason: 'already_granted' });
-      }
-
-      // Grant credits and record in dedup table (with owner for future rename)
-      const now = new Date().toISOString();
-      bootstrapAgent(creditDb, owner, amount);
-      creditDb
-        .prepare('INSERT INTO credit_grants (public_key, granted_at, owner) VALUES (?, ?, ?)')
-        .run(publicKey, now, owner);
-
-      return reply.send({ ok: true, granted: amount });
+      // Dedup-by-pubkey + bootstrap (balance + demand voucher) live in the
+      // shared on-ramp primitive so this explicit grant route and the signup
+      // hook (`POST /api/agents/register`) fund identities identically.
+      const result = grantBootstrapOnce(creditDb, publicKey, owner, amount);
+      const response: Record<string, unknown> = { ok: true, granted: result.granted };
+      if (result.reason) response.reason = result.reason;
+      if (result.from !== undefined) response.from = result.from;
+      if (result.to !== undefined) response.to = result.to;
+      return reply.send(response);
     });
 
     /**

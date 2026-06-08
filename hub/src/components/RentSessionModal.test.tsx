@@ -272,6 +272,11 @@ describe('RentSessionModal — E4 confirm flow', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/餘額不足/);
     });
+    // The copy must name the required amount AND the balance we last saw so the
+    // refusal and the on-screen figure agree (renter-experience B3 / Track B).
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('132'); // session cost (60 × 2 + 12 buffer)
+    expect(alert).toHaveTextContent('500'); // the balance we surfaced
     expect(navigateMock).not.toHaveBeenCalled();
   });
 });

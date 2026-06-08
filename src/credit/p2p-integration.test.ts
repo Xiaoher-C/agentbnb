@@ -165,8 +165,10 @@ describe('P2P Credit Integration (two separate SQLite databases)', () => {
     const escrowBeforeRelease = getEscrowStatus(requesterCreditDb, escrowId);
     expect(escrowBeforeRelease?.status).toBe('held');
 
+    // Hold was voucher-funded (balance stayed 100), so the refund returns to the
+    // voucher, NOT the spendable balance (Gap #1) — balance stays 100.
     releaseRequesterEscrow(requesterCreditDb, escrowId);
-    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(105);
+    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(100);
   });
 
   // ── Scenario 2: Rejection happens before provider execution ─────────────────
@@ -222,9 +224,10 @@ describe('P2P Credit Integration (two separate SQLite databases)', () => {
     // 3. Provider balance unchanged (no earning recorded)
     expect(getBalance(providerCreditDb, providerOwner)).toBe(50);
 
-    // 4. Requester releases escrow (refund to balance: 100 + 5 = 105, voucher was spent)
+    // 4. Requester releases escrow. The hold was voucher-funded (balance stayed
+    //    100), so the refund returns to the voucher, not the balance (Gap #1).
     releaseRequesterEscrow(requesterCreditDb, escrowId);
-    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(105);
+    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(100);
   });
 
   // ── Scenario 3: Invalid receipt is still blocked by the relay-only rule ────
@@ -485,9 +488,11 @@ describe('P2P Credit Integration (file-based DBs at /tmp paths)', () => {
     // Provider never settles direct paid remote execution.
     expect(getBalance(providerCreditDb, providerOwner)).toBe(50);
 
-    // Requester releases its own local hold after the rejection.
+    // Requester releases its own local hold after the rejection. The hold was
+    // voucher-funded (balance stayed 100), so the refund returns to the voucher,
+    // not the spendable balance (Gap #1) — balance stays 100.
     releaseRequesterEscrow(requesterCreditDb, escrowId);
-    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(110);
+    expect(getBalance(requesterCreditDb, requesterOwner)).toBe(100);
 
     // Verify the DB files actually exist on disk
     expect(existsSync(join(agentADir, 'registry.db'))).toBe(true);

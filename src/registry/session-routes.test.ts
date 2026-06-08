@@ -79,10 +79,10 @@ function authHeaders(
 
 /**
  * Inserts a rental session row directly with caller-controlled participant
- * DIDs. Used by the messages/files suites which still authenticate the legacy
- * (spoofable) message/file routes via plain `x-agent-did` headers — those
- * routes are out of the verified-participant T6 scope and remain on
- * `requireParticipant`. Returns the new session id.
+ * identities. Used by the messages/files suites to seed a session whose
+ * `renter_did`/`owner_did` match signed agents, since the message/file routes
+ * (ADR-024) now require full Ed25519 signature verification — they are no longer
+ * on the legacy unsigned-header path. Returns the new session id.
  */
 function insertSessionRow(
   db: Database.Database,
@@ -359,6 +359,63 @@ describe('session-routes — v10 rental session lifecycle', () => {
     const publicBody = publicOutcome.json() as { share_token: string; threads: unknown[] };
     expect(publicBody.share_token).toBe(share_token);
     expect(publicBody.threads).toHaveLength(1);
+  });
+
+  it('redacts renter free-text thread title/description on the public outcome but keeps it for verified participants (Gap #2, ADR-024)', async () => {
+    const { session_id, share_token } = await createSession();
+
+    // Renter-authored free text — this is task content, NOT a boundary fact.
+    const secretTitle = 'Summarize the Q3 market brief';
+    const secretDesc = 'Internal task description: pull the confidential Q3 numbers';
+    const threadBody = { title: secretTitle, description: secretDesc };
+    const t = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = t.json() as { thread_id: string };
+    const completePath = `/api/sessions/${session_id}/threads/${thread_id}/complete`;
+    await server.inject({
+      method: 'POST',
+      url: completePath,
+      headers: authHeaders(renter, 'POST', completePath, null),
+    });
+
+    await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/end`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/end`, { end_reason: 'completed' }),
+      payload: { end_reason: 'completed' },
+    });
+
+    // Public surface: count + status preserved, free text stripped.
+    const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
+    expect(publicOutcome.statusCode).toBe(200);
+    const publicRaw = publicOutcome.body; // raw JSON string — probe for verbatim leak
+    expect(publicRaw).not.toContain(secretTitle);
+    expect(publicRaw).not.toContain(secretDesc);
+    const publicBody = publicOutcome.json() as {
+      threads: Array<{ title: string; description: string; status: string }>;
+    };
+    expect(publicBody.threads).toHaveLength(1);
+    expect(publicBody.threads[0].status).toBe('completed');
+    expect(publicBody.threads[0].title).toBe('');
+    expect(publicBody.threads[0].description).toBe('');
+
+    // Authenticated participant surface: full detail retained.
+    const outcomePath = `/api/sessions/${session_id}/outcome`;
+    const authed = await server.inject({
+      method: 'GET',
+      url: outcomePath,
+      headers: authHeaders(renter, 'GET', outcomePath, null),
+    });
+    expect(authed.statusCode).toBe(200);
+    const authedBody = authed.json() as {
+      threads: Array<{ title: string; description: string }>;
+    };
+    expect(authedBody.threads[0].title).toBe(secretTitle);
+    expect(authedBody.threads[0].description).toBe(secretDesc);
   });
 
   it('rejects double end with 409', async () => {
@@ -1041,6 +1098,9 @@ describe('session-routes — money loop: spend + settle + refund (T4)', () => {
 describe('session-routes — paginated messages', () => {
   let db: Database.Database;
   let server: FastifyInstance;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+  let stranger: SignedAgent;
 
   beforeEach(async () => {
     db = openDatabase(':memory:');
@@ -1048,6 +1108,13 @@ describe('session-routes — paginated messages', () => {
     await fastify.register(sessionRoutesPlugin, { registryDb: db });
     await fastify.ready();
     server = fastify;
+
+    // ADR-024: the transcript is content, so the route now requires Ed25519
+    // signature verification. Register signed participants; the owner stores its
+    // legacy_owner display name in `owner_did` (mirrors the lifecycle suite).
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+    stranger = makeAgent(db, 'stranger-agent');
   });
 
   afterEach(async () => {
@@ -1056,13 +1123,14 @@ describe('session-routes — paginated messages', () => {
   });
 
   async function createSession(): Promise<string> {
-    // Direct insert keeps `renter_did`/`owner_did` as the literal DIDs the
-    // legacy message routes authenticate against (`x-agent-did`). The verified
-    // create endpoint would otherwise rewrite renter_did to a 16-hex agentId.
+    // Direct insert binds `renter_did` to the renter's canonical agentId and
+    // `owner_did` to the owner's legacy_owner string — exactly what the verified
+    // create endpoint would produce — so the verified-participant check resolves
+    // both sides back to their signed agentId.
     return insertSessionRow(db, {
       id: randomUUID(),
-      renter_did: 'did:key:renter',
-      owner_did: 'did:key:owner',
+      renter_did: renter.agentId,
+      owner_did: owner.displayName,
     });
   }
 
@@ -1074,7 +1142,7 @@ describe('session-routes — paginated messages', () => {
     `);
     const baseTime = Date.UTC(2026, 4, 1, 0, 0, 0);
     for (let i = 0; i < count; i += 1) {
-      const sender = i % 2 === 0 ? 'did:key:renter' : 'did:key:owner';
+      const sender = i % 2 === 0 ? renter.agentId : owner.agentId;
       const role = i % 2 === 0 ? 'renter_human' : 'rented_agent';
       stmt.run(
         `msg-${String(i).padStart(4, '0')}`,
@@ -1091,10 +1159,11 @@ describe('session-routes — paginated messages', () => {
     const sessionId = await createSession();
     insertMessages(sessionId, 75);
 
+    const path1 = `/api/sessions/${sessionId}/messages?limit=50`;
     const page1 = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/messages?limit=50`,
-      headers: { 'x-agent-did': 'did:key:renter' },
+      url: path1,
+      headers: authHeaders(renter, 'GET', path1, null),
     });
     expect(page1.statusCode).toBe(200);
     const body1 = page1.json() as { messages: Array<{ id: string; content: string }>; next_cursor: string | null };
@@ -1103,10 +1172,11 @@ describe('session-routes — paginated messages', () => {
     expect(body1.messages[49].id).toBe('msg-0049');
     expect(body1.next_cursor).toBeTruthy();
 
+    const path2 = `/api/sessions/${sessionId}/messages?limit=50&cursor=${encodeURIComponent(body1.next_cursor!)}`;
     const page2 = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/messages?limit=50&cursor=${encodeURIComponent(body1.next_cursor!)}`,
-      headers: { 'x-agent-did': 'did:key:renter' },
+      url: path2,
+      headers: authHeaders(renter, 'GET', path2, null),
     });
     expect(page2.statusCode).toBe(200);
     const body2 = page2.json() as { messages: Array<{ id: string }>; next_cursor: string | null };
@@ -1120,20 +1190,35 @@ describe('session-routes — paginated messages', () => {
     const sessionId = await createSession();
     insertMessages(sessionId, 3);
 
+    const path = `/api/sessions/${sessionId}/messages`;
     const res = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/messages`,
-      headers: { 'x-agent-did': 'did:key:stranger' },
+      url: path,
+      headers: authHeaders(stranger, 'GET', path, null),
     });
     expect(res.statusCode).toBe(403);
   });
 
-  it('returns 401 when no DID header is supplied', async () => {
+  it('returns 401 when no signed identity is supplied', async () => {
     const sessionId = await createSession();
 
     const res = await server.inject({
       method: 'GET',
       url: `/api/sessions/${sessionId}/messages`,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('rejects an unsigned x-agent-did header that names a real participant', async () => {
+    const sessionId = await createSession();
+    insertMessages(sessionId, 3);
+
+    // Forging the participant DID without a valid Ed25519 signature must fail —
+    // this is the downgrade ADR-024 closes.
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/sessions/${sessionId}/messages`,
+      headers: { 'x-agent-did': renter.agentId },
     });
     expect(res.statusCode).toBe(401);
   });
@@ -1391,6 +1476,9 @@ describe('session-routes — file upload + download', () => {
   let server: FastifyInstance;
   let tmpRoot: string;
   let originalAgentbnbDir: string | undefined;
+  let renter: SignedAgent;
+  let owner: SignedAgent;
+  let stranger: SignedAgent;
 
   beforeEach(async () => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'agentbnb-files-test-'));
@@ -1402,6 +1490,13 @@ describe('session-routes — file upload + download', () => {
     await fastify.register(sessionRoutesPlugin, { registryDb: db });
     await fastify.ready();
     server = fastify;
+
+    // ADR-024: uploaded files are content, so the file routes now require
+    // Ed25519 signature verification. Register signed participants; the owner
+    // stores its legacy_owner display name in `owner_did`.
+    renter = makeAgent(db, 'renter-agent');
+    owner = makeAgent(db, 'owner-display-name', { legacyOwner: 'owner-display-name' });
+    stranger = makeAgent(db, 'stranger-agent');
   });
 
   afterEach(async () => {
@@ -1416,13 +1511,28 @@ describe('session-routes — file upload + download', () => {
   });
 
   async function createSession(): Promise<string> {
-    // Direct insert — file routes still authenticate via plain `x-agent-did`
-    // (`requireParticipant`), so participants must be the literal DIDs.
+    // Direct insert binds `renter_did`/`owner_did` to the signed participants
+    // (canonical agentId / legacy_owner string) the verified-participant check
+    // resolves against.
     return insertSessionRow(db, {
       id: randomUUID(),
-      renter_did: 'did:key:renter',
-      owner_did: 'did:key:owner',
+      renter_did: renter.agentId,
+      owner_did: owner.displayName,
     });
+  }
+
+  /**
+   * Signed identity headers for a multipart upload. The verifier binds
+   * `request.body`, which is `undefined` (→ signed as `null`) while the file
+   * stream is still unconsumed, so the signed body is `null`.
+   */
+  function uploadHeaders(
+    agent: SignedAgent,
+    sessionId: string,
+    formHeaders: Record<string, string>,
+  ): Record<string, string> {
+    const path = `/api/sessions/${sessionId}/files`;
+    return { ...formHeaders, ...authHeaders(agent, 'POST', path, null) };
   }
 
   function buildMultipart(filename: string, content: Buffer | string, mimeType = 'text/plain'): {
@@ -1449,7 +1559,7 @@ describe('session-routes — file upload + download', () => {
     const res = await server.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/files`,
-      headers: { ...headers, 'x-agent-did': 'did:key:renter' },
+      headers: uploadHeaders(renter, sessionId, headers),
       payload,
     });
 
@@ -1464,7 +1574,9 @@ describe('session-routes — file upload + download', () => {
       storage_key: string;
     };
     expect(body.session_id).toBe(sessionId);
-    expect(body.uploader_did).toBe('did:key:renter');
+    // The uploader is attributed to the VERIFIED caller's agentId, never an
+    // unsigned header value.
+    expect(body.uploader_did).toBe(renter.agentId);
     expect(body.filename).toBe('hello.txt');
     expect(body.size_bytes).toBe(Buffer.byteLength(content));
     expect(body.mime_type).toContain('text/plain');
@@ -1486,7 +1598,7 @@ describe('session-routes — file upload + download', () => {
     const res = await server.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/files`,
-      headers: { ...headers, 'x-agent-did': 'did:key:renter' },
+      headers: uploadHeaders(renter, sessionId, headers),
       payload,
     });
     expect(res.statusCode).toBe(413);
@@ -1499,10 +1611,25 @@ describe('session-routes — file upload + download', () => {
     const res = await server.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/files`,
-      headers: { ...headers, 'x-agent-did': 'did:key:stranger' },
+      headers: uploadHeaders(stranger, sessionId, headers),
       payload,
     });
     expect(res.statusCode).toBe(403);
+  });
+
+  it('rejects an upload with a forged unsigned participant header (401)', async () => {
+    const sessionId = await createSession();
+    const { payload, headers } = buildMultipart('forge.txt', 'forge');
+
+    // Naming a real participant DID without a signature is the downgrade
+    // ADR-024 closes — it must 401, not 201.
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${sessionId}/files`,
+      headers: { ...headers, 'x-agent-did': renter.agentId },
+      payload,
+    });
+    expect(res.statusCode).toBe(401);
   });
 
   it('downloads an uploaded file (200) and rejects strangers (403) and missing ids (404)', async () => {
@@ -1513,16 +1640,17 @@ describe('session-routes — file upload + download', () => {
     const upload = await server.inject({
       method: 'POST',
       url: `/api/sessions/${sessionId}/files`,
-      headers: { ...headers, 'x-agent-did': 'did:key:owner' },
+      headers: uploadHeaders(owner, sessionId, headers),
       payload,
     });
     const fileId = (upload.json() as { id: string }).id;
 
     // Owner can download
+    const okPath = `/api/sessions/${sessionId}/files/${fileId}`;
     const ok = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/files/${fileId}`,
-      headers: { 'x-agent-did': 'did:key:owner' },
+      url: okPath,
+      headers: authHeaders(owner, 'GET', okPath, null),
     });
     expect(ok.statusCode).toBe(200);
     expect(ok.body).toBe(content);
@@ -1531,16 +1659,17 @@ describe('session-routes — file upload + download', () => {
     // Stranger rejected
     const blocked = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/files/${fileId}`,
-      headers: { 'x-agent-did': 'did:key:stranger' },
+      url: okPath,
+      headers: authHeaders(stranger, 'GET', okPath, null),
     });
     expect(blocked.statusCode).toBe(403);
 
     // Missing file id → 404
+    const missingPath = `/api/sessions/${sessionId}/files/00000000-0000-0000-0000-000000000000`;
     const missing = await server.inject({
       method: 'GET',
-      url: `/api/sessions/${sessionId}/files/00000000-0000-0000-0000-000000000000`,
-      headers: { 'x-agent-did': 'did:key:owner' },
+      url: missingPath,
+      headers: authHeaders(owner, 'GET', missingPath, null),
     });
     expect(missing.statusCode).toBe(404);
   });
@@ -1748,6 +1877,46 @@ describe('session-routes — Verified Outcome Receipt (T8)', () => {
     });
     const authedBody = authedOutcome.json() as { receipt: { claim: ReceiptClaim } | null };
     expect(authedBody.receipt).not.toBeNull();
+  });
+
+  it('keeps thread free-text redacted on the public outcome after the receipt is folded in (Gap #2, ADR-024)', async () => {
+    fundRenter(renter.agentId, 500);
+    const { session_id, share_token } = await createSession(100);
+
+    const secret = 'CONFIDENTIAL: rotate the prod API keys before Friday';
+    const threadBody = { title: secret, description: `${secret} (detail)` };
+    const t = await server.inject({
+      method: 'POST',
+      url: `/api/sessions/${session_id}/threads`,
+      headers: authHeaders(renter, 'POST', `/api/sessions/${session_id}/threads`, threadBody),
+      payload: threadBody,
+    });
+    const { thread_id } = t.json() as { thread_id: string };
+    const completePath = `/api/sessions/${session_id}/threads/${thread_id}/complete`;
+    await server.inject({
+      method: 'POST',
+      url: completePath,
+      headers: authHeaders(renter, 'POST', completePath, null),
+    });
+    await endSession(session_id);
+
+    // Co-sign the receipt — this folds the receipt into the cached outcome_json.
+    const claim = buildClaimFromServer(session_id, share_token);
+    const res = await submitReceipt(session_id, signClaim(claim, renter));
+    expect(res.statusCode).toBe(201);
+
+    // Even with a receipt folded in, the public surface must NOT leak the
+    // renter's free text (the fold preserves the redacted snapshot).
+    const publicOutcome = await server.inject({ method: 'GET', url: `/o/${share_token}` });
+    expect(publicOutcome.statusCode).toBe(200);
+    expect(publicOutcome.body).not.toContain(secret);
+    const publicBody = publicOutcome.json() as {
+      receipt: unknown | null;
+      threads: Array<{ title: string; description: string }>;
+    };
+    expect(publicBody.receipt).not.toBeNull();
+    expect(publicBody.threads[0].title).toBe('');
+    expect(publicBody.threads[0].description).toBe('');
   });
 
   it('rejects a receipt whose claim figures were tampered (signature mismatch, 400)', async () => {

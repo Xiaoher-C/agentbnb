@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
-import { openCreditDb, bootstrapAgent, getBalance } from './ledger.js';
+import { openCreditDb, bootstrapAgent, getBalance, getActiveVoucher } from './ledger.js';
 import {
   holdEscrow,
   getEscrowStatus,
   settleEscrow,
   settleEscrowPartial,
+  releaseEscrow,
   NETWORK_FEE_RATE,
 } from './escrow.js';
 
@@ -149,5 +150,101 @@ describe('settleEscrowPartial', () => {
 
   it('throws ESCROW_NOT_FOUND for an unknown escrow', () => {
     expect(() => settleEscrowPartial(db, 'nonexistent', 'provider-1', 5)).toThrow(/Escrow not found/i);
+  });
+});
+
+/**
+ * Voucher-funded refund routing (e2e-smoke-2026-06-07 Gap #1).
+ *
+ * When a hold is funded from a bootstrap demand voucher, the unspent remainder
+ * must return to the voucher's non-cashable headroom — NEVER the spendable
+ * balance. Otherwise a renter converts voucher credits into withdrawable
+ * balance (value leak / voucher double-spend in the rental loop).
+ */
+describe('settleEscrowPartial — voucher-funded refund routing (Gap #1)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    // Fresh renter gets a 50-credit balance AND a 50-credit demand voucher.
+    db = openCreditDb(':memory:');
+    bootstrapAgent(db, 'renter-v', 50);
+    bootstrapAgent(db, 'provider-v', 0);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('funds the hold from the voucher, leaving the spendable balance untouched', () => {
+    const voucherBefore = getActiveVoucher(db, 'renter-v');
+    expect(voucherBefore?.remaining).toBe(50);
+
+    const escrowId = holdEscrow(db, 'renter-v', 40, 'card-v');
+
+    // Balance untouched — the hold came out of the voucher.
+    expect(getBalance(db, 'renter-v')).toBe(50);
+    expect(getActiveVoucher(db, 'renter-v')?.remaining).toBe(10); // 50 - 40 held
+    expect(getEscrowStatus(db, escrowId)?.status).toBe('held');
+  });
+
+  it('refunds the unspent remainder to the VOUCHER, not the spendable balance (partial settle)', () => {
+    const escrowId = holdEscrow(db, 'renter-v', 40, 'card-v');
+    expect(getActiveVoucher(db, 'renter-v')?.remaining).toBe(10);
+
+    // Spend 10, refund 30. The 30 must go back to the voucher.
+    const result = settleEscrowPartial(db, escrowId, 'provider-v', 10);
+    expect(result.settled).toBe(10);
+    expect(result.refunded).toBe(30);
+
+    // CRITICAL: balance stays 50 (the leak would push it to 80).
+    expect(getBalance(db, 'renter-v')).toBe(50);
+    // Voucher headroom restored: 10 (leftover) + 30 (refund) = 40.
+    expect(getActiveVoucher(db, 'renter-v')?.remaining).toBe(40);
+  });
+
+  it('refunds the full budget to the voucher when nothing is spent (release semantics)', () => {
+    const escrowId = holdEscrow(db, 'renter-v', 40, 'card-v');
+
+    const result = settleEscrowPartial(db, escrowId, 'provider-v', 0);
+    expect(result).toEqual({ settled: 0, refunded: 40, fee: 0 });
+
+    expect(getBalance(db, 'renter-v')).toBe(50); // balance untouched
+    expect(getActiveVoucher(db, 'renter-v')?.remaining).toBe(50); // fully restored
+    expect(getEscrowStatus(db, escrowId)?.status).toBe('released');
+  });
+
+  it('never restores a voucher beyond its original issued amount', () => {
+    // Exhaust the whole voucher into a hold, then refund the lot.
+    const escrowId = holdEscrow(db, 'renter-v', 50, 'card-v');
+    expect(getActiveVoucher(db, 'renter-v')).toBeNull(); // remaining 0 → not active
+
+    settleEscrowPartial(db, escrowId, 'provider-v', 0); // full refund
+    const voucher = getActiveVoucher(db, 'renter-v');
+    expect(voucher?.remaining).toBe(50); // clamped to original amount, not 100
+    expect(getBalance(db, 'renter-v')).toBe(50); // balance still untouched
+  });
+
+  it('routes a voucher-funded release refund back to the voucher', () => {
+    const escrowId = holdEscrow(db, 'renter-v', 40, 'card-v');
+
+    releaseEscrow(db, escrowId);
+
+    expect(getBalance(db, 'renter-v')).toBe(50); // balance untouched
+    expect(getActiveVoucher(db, 'renter-v')?.remaining).toBe(50); // fully restored
+    expect(getEscrowStatus(db, escrowId)?.status).toBe('released');
+  });
+
+  it('still refunds to the BALANCE when the hold was balance-funded (voucher exhausted)', () => {
+    // First hold drains the voucher (50). Second hold must come from balance.
+    holdEscrow(db, 'renter-v', 50, 'card-v1');
+    expect(getActiveVoucher(db, 'renter-v')).toBeNull();
+
+    const balanceEscrow = holdEscrow(db, 'renter-v', 20, 'card-v2');
+    expect(getBalance(db, 'renter-v')).toBe(30); // 50 - 20 held from balance
+
+    const result = settleEscrowPartial(db, balanceEscrow, 'provider-v', 5);
+    expect(result.refunded).toBe(15);
+    // Balance-funded refund goes back to balance: 30 + 15 = 45.
+    expect(getBalance(db, 'renter-v')).toBe(45);
   });
 });

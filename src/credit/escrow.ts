@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { AgentBnBError } from '../types/index.js';
-import { registerProvider, getProviderNumber, getProviderBonus, getActiveVoucher, consumeVoucher } from './ledger.js';
+import { registerProvider, getProviderNumber, getProviderBonus, getActiveVoucher, consumeVoucher, restoreVoucher } from './ledger.js';
 import { recordSuccessfulHire } from './reliability-metrics.js';
 import { canonicalizeCreditOwner } from './owner-normalization.js';
 import { loadCoreConfig } from '../core-config.js';
@@ -40,6 +40,7 @@ interface EscrowMutationRow {
   amount: number;
   status: string;
   funding_source: string;
+  voucher_id: string | null;
 }
 
 function getEscrowForMutation(
@@ -47,7 +48,7 @@ function getEscrowForMutation(
   escrowId: string,
 ): EscrowMutationRow {
   const escrow = db
-    .prepare('SELECT id, owner, amount, status, funding_source FROM credit_escrow WHERE id = ?')
+    .prepare('SELECT id, owner, amount, status, funding_source, voucher_id FROM credit_escrow WHERE id = ?')
     .get(escrowId) as EscrowMutationRow | undefined;
   if (!escrow) {
     throw new AgentBnBError(`Escrow not found: ${escrowId}`, 'ESCROW_NOT_FOUND');
@@ -83,6 +84,46 @@ function updateEscrowStatus(
     );
   });
   transition();
+}
+
+/**
+ * Refunds `amount` credits for a finalizing escrow back to the SAME funding
+ * source the hold was drawn from.
+ *
+ * - `funding_source === 'voucher'` with a known `voucher_id` → restore to the
+ *   originating voucher (non-cashable headroom). This prevents a voucher-funded
+ *   renter from converting bootstrap-voucher credits into spendable balance on
+ *   refund (Gap #1 — voucher value leak / double-spend).
+ * - otherwise → credit the owner's spendable balance, as before.
+ *
+ * Either way a `refund` transaction is logged for the owner so the ledger trail
+ * is unchanged. Returns nothing; the caller owns status transitions.
+ *
+ * @param db - The credit database instance (must be inside a transaction).
+ * @param escrow - The escrow row being finalized.
+ * @param amount - Credits to refund. A non-positive amount is a no-op.
+ * @param now - ISO timestamp for the ledger row.
+ */
+function refundToSource(
+  db: Database.Database,
+  escrow: EscrowMutationRow,
+  amount: number,
+  now: string,
+): void {
+  if (amount <= 0) return;
+
+  if (escrow.funding_source === 'voucher' && escrow.voucher_id) {
+    // Return the unspent remainder to the voucher, NOT the spendable balance.
+    restoreVoucher(db, escrow.voucher_id, amount);
+  } else {
+    db.prepare(
+      'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
+    ).run(amount, now, escrow.owner);
+  }
+
+  db.prepare(
+    'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(randomUUID(), escrow.owner, amount, 'refund', escrow.id, now);
 }
 
 function assertEscrowCanFinalize(escrow: EscrowMutationRow): void {
@@ -131,9 +172,12 @@ export function holdEscrow(
       // Use voucher instead of balance
       consumeVoucher(db, voucher.id, amount);
 
+      // Record the originating voucher so a partial settle / release returns the
+      // unspent remainder to the voucher rather than the spendable balance
+      // (Gap #1 — voucher value leak).
       db.prepare(
-        'INSERT INTO credit_escrow (id, owner, amount, card_id, status, created_at, funding_source) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      ).run(escrowId, canonicalOwner, amount, cardId, 'held', now, 'voucher');
+        'INSERT INTO credit_escrow (id, owner, amount, card_id, status, created_at, funding_source, voucher_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(escrowId, canonicalOwner, amount, cardId, 'held', now, 'voucher', voucher.id);
 
       db.prepare(
         'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -342,19 +386,14 @@ export function settleEscrowPartial(
 
     const spent = Math.max(0, Math.min(spentAmount, escrow.amount));
 
-    // Nothing spent → full refund (release semantics).
+    // Nothing spent → full refund (release semantics). Routed back to the
+    // original funding source (voucher or balance) — Gap #1.
     if (spent === 0) {
-      db.prepare(
-        'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
-      ).run(escrow.amount, now, escrow.owner);
+      refundToSource(db, escrow, escrow.amount, now);
 
       db.prepare(
         'UPDATE credit_escrow SET status = ?, settled_at = ? WHERE id = ?',
       ).run('released', now, escrowId);
-
-      db.prepare(
-        'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(randomUUID(), escrow.owner, escrow.amount, 'refund', escrowId, now);
 
       return { settled: 0, refunded: escrow.amount, fee: 0 };
     }
@@ -386,15 +425,9 @@ export function settleEscrowPartial(
       ).run(randomUUID(), 'platform_treasury', feeAmount, 'network_fee', escrowId, now);
     }
 
-    // Refund the unspent remainder to the original requester.
-    if (refundAmount > 0) {
-      db.prepare(
-        'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
-      ).run(refundAmount, now, escrow.owner);
-      db.prepare(
-        'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(randomUUID(), escrow.owner, refundAmount, 'refund', escrowId, now);
-    }
+    // Refund the unspent remainder to the original funding source — voucher
+    // headroom for voucher-funded holds, spendable balance otherwise (Gap #1).
+    refundToSource(db, escrow, refundAmount, now);
 
     // Mark escrow as settled
     db.prepare(
@@ -457,20 +490,15 @@ export function releaseEscrow(db: Database.Database, escrowId: string): void {
     const escrow = getEscrowForMutation(db, escrowId);
     assertEscrowCanFinalize(escrow);
 
-    // Refund credits to original requester (balance refund regardless of funding source)
-    db.prepare(
-      'UPDATE credit_balances SET balance = balance + ?, updated_at = ? WHERE owner = ?',
-    ).run(escrow.amount, now, escrow.owner);
+    // Refund credits to the original funding source — voucher headroom for
+    // voucher-funded holds, spendable balance otherwise (Gap #1). Logs the
+    // refund transaction.
+    refundToSource(db, escrow, escrow.amount, now);
 
     // Mark escrow as released
     db.prepare(
       'UPDATE credit_escrow SET status = ?, settled_at = ? WHERE id = ?',
     ).run('released', now, escrowId);
-
-    // Log refund transaction
-    db.prepare(
-      'INSERT INTO credit_transactions (id, owner, amount, reason, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(randomUUID(), escrow.owner, escrow.amount, 'refund', escrowId, now);
   });
 
   release();

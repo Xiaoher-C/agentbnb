@@ -402,10 +402,11 @@ describe('AutoRequestor.requestWithAutonomy', () => {
     });
 
     expect(result.status).toBe('failed');
-    // Voucher used for hold (10 <= 50), release refunds to balance: 200 + 10 = 210
+    // Voucher used for hold (10 <= 50); release refunds to the voucher headroom,
+    // NOT spendable balance, so balance is unchanged at 200 (Gap #1).
     const { getBalance } = await import('../credit/ledger.js');
     const balance = getBalance(creditDb, 'alice');
-    expect(balance).toBe(210);
+    expect(balance).toBe(200);
   });
 
   it('all non-success outcomes write to request_log (failure logging per REQ-06)', async () => {

@@ -1,5 +1,5 @@
-import { execSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { SessionMessage } from './session-types.js';
@@ -55,10 +55,34 @@ export class SessionExecutor {
 
   /**
    * Clean up session context when a session ends.
+   *
+   * ADR-024 Layer 1 (owner-side residue): the claude-code engine writes the full
+   * conversation transcript to a plaintext `context.md` on the owner machine
+   * (see {@link executeClaudeCode}). Leaving it on disk after the session ends
+   * would keep a rented-session transcript on the owner's filesystem forever,
+   * contradicting the per-sessionId isolation promise. So clear the in-memory
+   * history AND remove the on-disk session directory. Best-effort: a failed
+   * delete must never throw out of session teardown.
    */
   cleanup(sessionId: string): void {
     this.histories.delete(sessionId);
     this.openclawExecutor?.cleanup(sessionId);
+    this.removeSessionDir(sessionId);
+  }
+
+  /**
+   * Remove the on-disk session directory (and its `context.md` transcript).
+   * Best-effort and silent — never throws.
+   *
+   * @param sessionId - The session whose directory should be removed.
+   */
+  private removeSessionDir(sessionId: string): void {
+    try {
+      const sessionDir = join(SESSIONS_DIR, sessionId);
+      rmSync(sessionDir, { recursive: true, force: true });
+    } catch {
+      // Disk cleanup is best-effort; never block session teardown on it.
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -81,10 +105,16 @@ export class SessionExecutor {
     const contextFile = join(sessionDir, 'context.md');
     writeFileSync(contextFile, buildContextFromHistory(skillId, history));
 
-    const escaped = message.replace(/"/g, '\\"').replace(/\$/g, '\\$');
     try {
-      const result = execSync(
-        `claude -p "${escaped}" --cwd "${sessionDir}"`,
+      // SECURITY (ADR-024 / shell-injection): run `claude` via execFileSync with
+      // an argv array and NO shell. The renter-controlled `message` is passed as
+      // a discrete argument value, so backticks, quotes, `$()`, backslashes, and
+      // newlines cannot break out into the command — interpolating into a shell
+      // string (the previous approach) was injectable despite quote/dollar
+      // escaping.
+      const result = execFileSync(
+        'claude',
+        ['-p', message, '--cwd', sessionDir],
         { encoding: 'utf-8', timeout: 90_000, stdio: ['pipe', 'pipe', 'pipe'] },
       );
       return result.trim();

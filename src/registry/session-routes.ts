@@ -291,11 +291,34 @@ interface SettleSummary {
 }
 
 /**
+ * Strips renter-authored free text (`title`, `description`) from threads,
+ * keeping only boundary-fact fields (ids, status, timestamps).
+ *
+ * ADR-024 (e2e-smoke-2026-06-07 Gap #2): thread `title`/`description` are
+ * renter-supplied free text describing the task — closer to conversation content
+ * than to a boundary fact. They must NEVER appear on the no-auth public outcome
+ * (`GET /o/:share_token`) or in the persisted `outcome_json` that backs it. The
+ * authenticated `GET /api/sessions/:id/outcome` keeps the full detail by
+ * rebuilding from DB without redaction.
+ *
+ * @param threads - The full thread list loaded from DB.
+ * @returns A new array with `title`/`description` blanked; counts/status intact.
+ */
+function redactThreadContent(threads: Thread[]): Thread[] {
+  return threads.map((t) => ({
+    ...t,
+    title: '',
+    description: '',
+  }));
+}
+
+/**
  * Build an OutcomePage snapshot from current DB state.
  *
- * Used by both `POST /api/sessions/:id/end` (to persist outcome_json) and
- * `GET /o/:share_token` (to render public outcome). Pure function over DB
- * state, no side effects.
+ * Used by `POST /api/sessions/:id/end` (to persist the PUBLIC outcome_json),
+ * `GET /o/:share_token` (public, no-auth render), and
+ * `GET /api/sessions/:id/outcome` (authenticated, full-detail render). Pure
+ * function over DB state, no side effects.
  *
  * @param db - Registry database.
  * @param session - The (possibly in-memory, ended) session row.
@@ -305,13 +328,19 @@ interface SettleSummary {
  *   instead of computing `budget - spent` on a column. When omitted (no money
  *   wired, or a pre-settle/in-progress build), the figures fall back to the
  *   persisted `spent_credits` and `budget - spent`.
+ * @param redactThreads - When true (the default for any public-facing or
+ *   persisted snapshot), strip renter-authored thread `title`/`description`
+ *   per ADR-024 (Gap #2). Pass `false` only for the authenticated participant
+ *   read path, which is allowed to see the full task detail.
  */
 function buildOutcome(
   db: Database.Database,
   session: RentalSessionRow,
   settleSummary?: SettleSummary,
+  redactThreads: boolean = true,
 ): OutcomePage {
-  const threads = loadThreads(db, session.id);
+  const loadedThreads = loadThreads(db, session.id);
+  const threads = redactThreads ? redactThreadContent(loadedThreads) : loadedThreads;
   const rating = loadRating(db, session.id);
 
   const startMs = session.started_at ? Date.parse(session.started_at) : Date.parse(session.created_at);
@@ -325,6 +354,27 @@ function buildOutcome(
   const creditRefunded =
     settleSummary?.credit_refunded ?? Math.max(0, session.budget_credits - session.spent_credits);
 
+  // Participant DIDs are KEPT in full (not de-identified) by deliberate decision.
+  // ADR-024 §六 classes outcome-page agent identifiers as allowed metadata, and
+  // they are load-bearing on BOTH sides of the boundary:
+  //   1. The co-signed receipt `claim` (buildReceiptClaim) carries the canonical
+  //      renter/owner agent ids in full — they are REQUIRED for offline
+  //      signature verification and are already public on the same page. Masking
+  //      `participants.did` while the claim still exposes the same id would be
+  //      inconsistent and would yield zero privacy benefit.
+  //   2. The Hub renders DIDs only via a truncated `shortDid()` display helper,
+  //      and uses the full `participants[].did` to gate the renter-only rating
+  //      form and to rebuild the receipt claim's `owner_agent_id` — masking the
+  //      server payload would silently break both.
+  // The real content-leak fix on this public surface is thread title/description
+  // redaction (above), verified by the live E2E smoke (Gap #2). See
+  // privacy-softspots §1.4: thread free-text was the leak; raw DIDs are deferred
+  // to the ADR-024 §七 de-identification spec and are not masked here.
+  const participants: Participant[] = [
+    { did: session.renter_did, role: 'renter_human' },
+    { did: session.owner_did, role: 'rented_agent' },
+  ];
+
   return {
     generated_at: new Date().toISOString(),
     summary: {
@@ -336,10 +386,7 @@ function buildOutcome(
       duration_seconds: durationSeconds,
     },
     threads,
-    participants: [
-      { did: session.renter_did, role: 'renter_human' },
-      { did: session.owner_did, role: 'rented_agent' },
-    ],
+    participants,
     rating,
     receipt: loadReceipt(session),
     share_token: session.share_token ?? '',
@@ -475,36 +522,6 @@ function extractCallerDid(request: FastifyRequest): string | null {
 }
 
 /**
- * Looks up a session and confirms the caller is a participant
- * (renter or owner). Returns the session row, or replies with 401/403/404
- * as appropriate and returns null.
- */
-function requireParticipant(
-  db: Database.Database,
-  request: FastifyRequest,
-  reply: FastifyReply,
-  sessionId: string,
-): RentalSessionRow | null {
-  const row = db
-    .prepare<[string], RentalSessionRow>('SELECT * FROM rental_sessions WHERE id = ?')
-    .get(sessionId);
-  if (!row) {
-    reply.code(404).send({ error: 'Session not found' });
-    return null;
-  }
-  const callerDid = extractCallerDid(request);
-  if (!callerDid) {
-    reply.code(401).send({ error: 'Caller DID required (x-agent-did header)' });
-    return null;
-  }
-  if (callerDid !== row.renter_did && callerDid !== row.owner_did) {
-    reply.code(403).send({ error: 'Not a session participant' });
-    return null;
-  }
-  return row;
-}
-
-/**
  * Computes the set of identity strings that a verified caller may legitimately
  * present as a session participant.
  *
@@ -597,8 +614,8 @@ interface VerifiedParticipant {
 /**
  * Loads a session and confirms the caller is a verified participant.
  *
- * Unlike the legacy {@link requireParticipant} (which trusts an unsigned
- * `x-agent-did` header), this performs full Ed25519 signature verification via
+ * Unlike trusting an unsigned `x-agent-did`/`x-agent-id`/Bearer header (the
+ * old participant gate), this performs full Ed25519 signature verification via
  * {@link tryVerifyIdentity} and then matches the verified agentId against the
  * session's participants, tolerating the DID↔owner-name mapping (§2.4).
  *
@@ -856,6 +873,11 @@ export async function sessionRoutesPlugin(
           duration_min: { type: 'integer', minimum: 1, maximum: 720 },
           budget_credits: { type: 'integer', minimum: 1 },
           current_mode: { type: 'string', enum: ['direct', 'proxy'] },
+          // ADR-024 contract marker: rental code paths propagate session_mode=true
+          // so the privacy gate stays enforceable. Accepted (and documented) here;
+          // the REST create path is rental-only and already privacy-isolated, so
+          // it is currently informational rather than behaviour-changing.
+          session_mode: { type: 'boolean' },
         },
       },
     },
@@ -1204,13 +1226,18 @@ export async function sessionRoutesPlugin(
       end_reason: body.end_reason ?? 'completed',
     };
 
-    const outcome = buildOutcome(db, ended, settleSummary);
+    // The PERSISTED outcome_json backs the no-auth public `GET /o/:share_token`,
+    // so it MUST be redacted of renter free-text thread title/description
+    // (ADR-024, Gap #2). The `/end` response goes to the verified participant who
+    // is ending the session, so it may carry the full task detail.
+    const publicOutcome = buildOutcome(db, ended, settleSummary); // redacted (default)
+    const participantOutcome = buildOutcome(db, ended, settleSummary, false);
 
     db.prepare(`
       UPDATE rental_sessions
       SET status = ?, ended_at = ?, end_reason = ?, outcome_json = ?
       WHERE id = ?
-    `).run(ended.status, ended.ended_at, ended.end_reason, JSON.stringify(outcome), id);
+    `).run(ended.status, ended.ended_at, ended.end_reason, JSON.stringify(publicOutcome), id);
 
     // Expose the two boundary facts the renter needs to rebuild the receipt
     // `claim` byte-identically (T9, `hub/src/lib/receipt.ts`) — `escrow_id` and
@@ -1219,7 +1246,7 @@ export async function sessionRoutesPlugin(
     // renter who is about to co-sign. Boundary metadata only, never content.
     return reply.send({
       session_id: id,
-      outcome,
+      outcome: participantOutcome,
       escrow_id: ended.escrow_id ?? '',
       ended_at: ended.ended_at ?? '',
     });
@@ -1242,15 +1269,13 @@ export async function sessionRoutesPlugin(
     if (!verified) return;
     const { row } = verified;
 
-    // Prefer persisted outcome (post-end) over fresh-built (in-progress)
-    if (row.outcome_json) {
-      try {
-        return reply.send(JSON.parse(row.outcome_json) as OutcomePage);
-      } catch {
-        // Corrupted — fall through to fresh build
-      }
-    }
-    return reply.send(buildOutcome(db, row));
+    // This route is participant-authenticated, so it serves the FULL task detail
+    // (un-redacted thread title/description). We deliberately do NOT serve the
+    // cached `outcome_json` here: that cache is the redacted PUBLIC snapshot
+    // (ADR-024, Gap #2). Rebuild from DB instead — `buildOutcome` re-derives the
+    // settle figures from the persisted spend and folds the co-signed receipt via
+    // loadReceipt(), so the post-end snapshot is faithful while keeping detail.
+    return reply.send(buildOutcome(db, row, undefined, false));
   });
 
   // POST /api/sessions/:id/rating — submit renter rating
@@ -1542,7 +1567,7 @@ export async function sessionRoutesPlugin(
     return reply.send({ thread_id: tid, completed_at: now });
   });
 
-  // GET /api/sessions/:id/messages — paginated message read (participant only)
+  // GET /api/sessions/:id/messages — paginated message read (verified participant only)
   fastify.get('/api/sessions/:id/messages', {
     schema: {
       tags: ['rental-sessions'],
@@ -1562,7 +1587,9 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!requireParticipant(db, request, reply, id)) return;
+    // ADR-024: the message transcript is conversation content. Gate it behind
+    // full Ed25519 signature verification, never the legacy unsigned-header path.
+    if (!(await requireVerifiedParticipant(db, request, reply, id))) return;
 
     const query = (request.query ?? {}) as { cursor?: string; limit?: number };
     const limit = Math.min(query.limit ?? DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
@@ -1599,7 +1626,7 @@ export async function sessionRoutesPlugin(
     });
   });
 
-  // POST /api/sessions/:id/files — multipart file upload (participant only)
+  // POST /api/sessions/:id/files — multipart file upload (verified participant only)
   fastify.post('/api/sessions/:id/files', {
     schema: {
       tags: ['rental-sessions'],
@@ -1612,8 +1639,10 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const session = requireParticipant(db, request, reply, id);
-    if (!session) return;
+    // ADR-024: uploaded files are session content. Require full Ed25519
+    // signature verification, never the legacy unsigned-header path.
+    const verified = await requireVerifiedParticipant(db, request, reply, id);
+    if (!verified) return;
 
     if (!request.isMultipart()) {
       return reply.code(400).send({ error: 'multipart/form-data required' });
@@ -1644,7 +1673,8 @@ export async function sessionRoutesPlugin(
       return reply.code(413).send({ error: 'File exceeds 10 MB limit' });
     }
 
-    const callerDid = extractCallerDid(request) as string;
+    // Attribute the upload to the verified caller, never an unsigned header.
+    const callerDid = verified.callerAgentId;
     const now = new Date().toISOString();
 
     const fileRef: FileRef = {
@@ -1677,7 +1707,7 @@ export async function sessionRoutesPlugin(
     return reply.code(201).send(fileRef);
   });
 
-  // GET /api/sessions/:id/files/:file_id — stream a stored file (participant only)
+  // GET /api/sessions/:id/files/:file_id — stream a stored file (verified participant only)
   fastify.get('/api/sessions/:id/files/:file_id', {
     schema: {
       tags: ['rental-sessions'],
@@ -1693,7 +1723,9 @@ export async function sessionRoutesPlugin(
     },
   }, async (request, reply) => {
     const { id, file_id } = request.params as { id: string; file_id: string };
-    if (!requireParticipant(db, request, reply, id)) return;
+    // ADR-024: downloading session files exfiltrates content. Require full
+    // Ed25519 signature verification, never the legacy unsigned-header path.
+    if (!(await requireVerifiedParticipant(db, request, reply, id))) return;
 
     const row = db
       .prepare<[string, string], SessionFileRow>(
@@ -1742,11 +1774,15 @@ export async function sessionRoutesPlugin(
 
     if (row.outcome_json) {
       try {
-        return reply.send(JSON.parse(row.outcome_json) as OutcomePage);
+        const cached = JSON.parse(row.outcome_json) as OutcomePage;
+        // Defense-in-depth (ADR-024, Gap #2): the cache is written redacted, but
+        // re-redact on serve so any legacy un-redacted snapshot can never leak
+        // renter free-text thread title/description on this no-auth surface.
+        return reply.send({ ...cached, threads: redactThreadContent(cached.threads ?? []) });
       } catch {
         // fall through
       }
     }
-    return reply.send(buildOutcome(db, row));
+    return reply.send(buildOutcome(db, row)); // redacted by default
   });
 }
