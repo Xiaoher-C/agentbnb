@@ -675,19 +675,31 @@ export function registerWebSocketRelay(
     pendingRequests.delete(msg.id);
 
     // If this is a job-dispatched request, delegate to job relay response handler
-    if (pending.jobId && creditDb) {
-      try {
-        handleJobRelayResponse({
-          registryDb: db,
-          creditDb,
-          jobId: pending.jobId,
-          escrowId: pending.escrowId,
-          relayOwner: pending.targetOwner ?? '',
-          result: msg.error === undefined ? msg.result : undefined,
-          error: msg.error,
-        });
-      } catch (e) {
-        console.error('[relay] job relay response handling failed:', e);
+    if (pending.jobId) {
+      if (creditDb) {
+        try {
+          handleJobRelayResponse({
+            registryDb: db,
+            creditDb,
+            jobId: pending.jobId,
+            escrowId: pending.escrowId,
+            relayOwner: pending.targetOwner ?? '',
+            result: msg.error === undefined ? msg.result : undefined,
+            error: msg.error,
+          });
+        } catch (e) {
+          console.error('[relay] job relay response handling failed:', e);
+        }
+      }
+      // Notify an in-process dispatcher (hub-agent executor) AFTER job/escrow settlement
+      if (pending.onJobSettled) {
+        try {
+          pending.onJobSettled(
+            msg.error === undefined ? { result: msg.result } : { error: msg.error },
+          );
+        } catch (e) {
+          console.error('[relay] onJobSettled callback error:', e);
+        }
       }
       // Still forward response to origin if connected
       const originWs = connections.get(pending.originOwner);
@@ -783,8 +795,32 @@ export function registerWebSocketRelay(
         clearPendingTimers(pending);
         pendingRequests.delete(reqId);
 
-        if (pending.escrowId && creditDb) {
+        const disconnectError = { code: -32603, message: 'Provider disconnected' };
+
+        if (pending.jobId && creditDb) {
+          // Job-dispatched request: fail the job and release escrow through the
+          // shared job handler (single escrow release path — no double refund).
+          try {
+            handleJobRelayResponse({
+              registryDb: db,
+              creditDb,
+              jobId: pending.jobId,
+              escrowId: pending.escrowId,
+              relayOwner: owner,
+              error: disconnectError,
+            });
+          } catch (e) {
+            console.error('[relay] job failure on provider disconnect failed:', e);
+          }
+        } else if (pending.escrowId && creditDb) {
           try { releaseForRelay(creditDb, pending.escrowId); } catch (e) { console.error('[relay] escrow release on disconnect failed:', e); }
+        }
+
+        // Settle any in-process dispatcher awaiting this job
+        if (pending.onJobSettled) {
+          try { pending.onJobSettled({ error: disconnectError }); } catch (e) {
+            console.error('[relay] onJobSettled callback error on disconnect:', e);
+          }
         }
 
         const originWs = connections.get(pending.originOwner);
@@ -792,7 +828,7 @@ export function registerWebSocketRelay(
           sendMessage(originWs, {
             type: 'response',
             id: reqId,
-            error: { code: -32603, message: 'Provider disconnected' },
+            error: disconnectError,
           });
         }
       } else if (pending.originOwner === owner) {
