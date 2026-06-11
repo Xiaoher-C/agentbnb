@@ -82,7 +82,7 @@
     { "method": "GET", "path": "/api/evolution/history", "auth": "anon", "note": "Public evolution read (evolution/api.ts)." },
 
     { "method": "POST", "path": "/api/sessions", "auth": "signed", "note": "tryVerifyIdentity — renter_did bound to the verified caller; IP rate-limited 10/min (session-routes.ts)." },
-    { "method": "GET", "path": "/api/sessions/list", "auth": "anon", "note": "extractCallerDid reads UNSIGNED x-agent-did/x-agent-id/Bearer headers — 401 without a claimed identity, but the claim is NOT cryptographically verified, so any caller can list any DID's session metadata (session-routes.ts ~L526). Known soft spot — upgrade to tryVerifyIdentity." },
+    { "method": "GET", "path": "/api/sessions/list", "auth": "signed", "note": "tryVerifyIdentity (Ed25519 DID headers) — listing scoped to the verified caller's alias set; no Bearer fallback. Previously trusted unsigned x-agent-did/x-agent-id claims, which let any caller enumerate any DID's sessions and harvest share_tokens (session-routes.ts)." },
     { "method": "GET", "path": "/api/sessions/:id", "auth": "signed", "note": "requireVerifiedParticipant — Ed25519 verified AND must be a session participant (session-routes.ts)." },
     { "method": "POST", "path": "/api/sessions/:id/end", "auth": "signed", "note": "requireVerifiedParticipant; rate-limited 30/min (session-routes.ts)." },
     { "method": "GET", "path": "/api/sessions/:id/outcome", "auth": "signed", "note": "requireVerifiedParticipant — serves un-redacted outcome (session-routes.ts)." },

@@ -514,33 +514,6 @@ function getSessionFilesDir(sessionId: string): string {
 }
 
 /**
- * Extracts the caller DID from a request.
- *
- * Accepts (in priority order):
- *   - `x-agent-did: <did>` header (preferred — used by Hub WS clients)
- *   - `x-agent-id: <id>` header (used by Hub authedFetch — DID auth flow)
- *   - `Authorization: Bearer <did>` (legacy — UCAN/JWT may live here in v2)
- *
- * Returns `null` when no DID can be parsed. Callers must enforce policy.
- */
-function extractCallerDid(request: FastifyRequest): string | null {
-  const headerDid = request.headers['x-agent-did'];
-  if (typeof headerDid === 'string' && headerDid.length > 0) {
-    return headerDid;
-  }
-  const headerAgentId = request.headers['x-agent-id'];
-  if (typeof headerAgentId === 'string' && headerAgentId.length > 0) {
-    return headerAgentId;
-  }
-  const authz = request.headers.authorization;
-  if (typeof authz === 'string' && authz.startsWith('Bearer ')) {
-    const value = authz.slice('Bearer '.length).trim();
-    if (value.length > 0) return value;
-  }
-  return null;
-}
-
-/**
  * Computes the set of identity strings that a verified caller may legitimately
  * present as a session participant.
  *
@@ -1028,9 +1001,14 @@ export async function sessionRoutesPlugin(
       },
     },
   }, async (request, reply) => {
-    const callerDid = extractCallerDid(request);
-    if (!callerDid) {
-      return reply.code(401).send({ error: 'Caller identity required (x-agent-did, x-agent-id, or Bearer)' });
+    // Listing requires FULL Ed25519 signature verification — the previous
+    // unsigned x-agent-did/x-agent-id/Bearer claim let ANY caller enumerate
+    // another identity's sessions (and harvest their share_tokens). Same gate
+    // as the other signed session routes (`requireVerifiedParticipant`,
+    // POST /api/sessions); this surface has no Bearer fallback.
+    const auth = await tryVerifyIdentity(request, { agentDb: db });
+    if (!auth.valid) {
+      return reply.code(401).send({ error: 'Verified identity required', reason: auth.reason });
     }
 
     const query = (request.query ?? {}) as {
@@ -1044,20 +1022,28 @@ export async function sessionRoutesPlugin(
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const decoded = decodeListCursor(query.cursor);
 
-    // Privacy contract (ADR-024): every query is scoped to the authed
+    // The participant columns store mixed identity forms (§2.4): `renter_did`
+    // is the canonical 16-hex agentId, while older rows may carry the Hub
+    // `agent-<hex>` form or a legacy owner string in `owner_did`. Expand the
+    // verified agentId into its unique alias set — the same mapping
+    // `requireVerifiedParticipant` uses.
+    const aliases = [...callerIdentityAliases(db, auth.agentId)];
+    const aliasPlaceholders = aliases.map(() => '?').join(', ');
+
+    // Privacy contract (ADR-024): every query is scoped to the verified
     // identity — a caller can never read sessions they did not participate in.
     const whereClauses: string[] = [];
     const params: Array<string | number> = [];
 
     if (role === 'renter') {
-      whereClauses.push('renter_did = ?');
-      params.push(callerDid);
+      whereClauses.push(`renter_did IN (${aliasPlaceholders})`);
+      params.push(...aliases);
     } else if (role === 'owner') {
-      whereClauses.push('owner_did = ?');
-      params.push(callerDid);
+      whereClauses.push(`owner_did IN (${aliasPlaceholders})`);
+      params.push(...aliases);
     } else {
-      whereClauses.push('(renter_did = ? OR owner_did = ?)');
-      params.push(callerDid, callerDid);
+      whereClauses.push(`(renter_did IN (${aliasPlaceholders}) OR owner_did IN (${aliasPlaceholders}))`);
+      params.push(...aliases, ...aliases);
     }
 
     if (status === 'active') {
