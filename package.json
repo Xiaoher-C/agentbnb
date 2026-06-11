@@ -51,6 +51,7 @@
     "test:watch": "vitest",
     "lint": "eslint src/",
     "typecheck": "tsc --noEmit",
+    "audit:routes": "tsx scripts/audit-route-auth.ts",
     "prepublishOnly": "pnpm run build && pnpm run typecheck && pnpm run test:run"
   },
   "keywords": [
