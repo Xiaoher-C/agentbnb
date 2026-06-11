@@ -73,11 +73,11 @@
     { "method": "GET", "path": "/api/skills/:skillId/inspect", "auth": "anon", "note": "Public read-only SKILL.md inspection; IP rate-limited 120/min (skill-routes.ts)." },
     { "method": "GET", "path": "/api/skills/:skillId/raw", "auth": "anon", "note": "Public raw SKILL.md read (skill-routes.ts)." },
 
-    { "method": "POST", "path": "/api/feedback", "auth": "anon", "note": "No identity check — schema-validated, transaction must exist in request_log, one feedback per transaction (feedback/api.ts). Known soft spot: feedback is not bound to a signed caller." },
+    { "method": "POST", "path": "/api/feedback", "auth": "anon", "note": "No identity check — schema-validated, transaction must exist in request_log, one feedback per transaction; per-route IP rate limit 30/min (feedback/api.ts). Known soft spot: feedback is not bound to a signed caller." },
     { "method": "GET", "path": "/api/feedback/:skill_id", "auth": "anon", "note": "Public feedback read (feedback/api.ts)." },
     { "method": "GET", "path": "/api/reputation/:agent_id", "auth": "anon", "note": "Public reputation read (feedback/api.ts)." },
 
-    { "method": "POST", "path": "/api/evolution/publish", "auth": "anon", "note": "No identity check — schema-validated only (evolution/api.ts). Known soft spot: unauthenticated write." },
+    { "method": "POST", "path": "/api/evolution/publish", "auth": "anon", "note": "No identity check — schema-validated only; per-route IP rate limit 30/min (evolution/api.ts). Known soft spot: unauthenticated write." },
     { "method": "GET", "path": "/api/evolution/latest", "auth": "anon", "note": "Public evolution read (evolution/api.ts)." },
     { "method": "GET", "path": "/api/evolution/history", "auth": "anon", "note": "Public evolution read (evolution/api.ts)." },
 

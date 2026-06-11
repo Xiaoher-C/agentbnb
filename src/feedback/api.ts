@@ -38,6 +38,10 @@ const feedbackPlugin: FastifyPluginAsync<FeedbackPluginOptions> = async (
    * Returns 201 with { feedback_id, received_at } on success.
    */
   fastify.post('/api/feedback', {
+    // Per-IP rate limit (enforced by the globally registered @fastify/rate-limit
+    // in src/registry/server.ts — same pattern as session-routes.ts): this is an
+    // unauthenticated write, so it must at least be throttled.
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
     schema: {
       tags: ['feedback'],
       summary: 'Submit structured feedback for a completed transaction',

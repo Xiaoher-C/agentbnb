@@ -34,6 +34,10 @@ const evolutionPlugin: FastifyPluginAsync<EvolutionPluginOptions> = async (
    * Returns 400 with validation issues on failure.
    */
   fastify.post('/api/evolution/publish', {
+    // Per-IP rate limit (enforced by the globally registered @fastify/rate-limit
+    // in src/registry/server.ts — same pattern as session-routes.ts): this is an
+    // unauthenticated write, so it must at least be throttled.
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
     schema: {
       tags: ['evolution'],
       summary: 'Publish a new template evolution record',

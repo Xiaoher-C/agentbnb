@@ -224,3 +224,62 @@ describe('GET /api/evolution/history', () => {
     expect(response.statusCode).toBe(400);
   });
 });
+
+describe('POST /api/evolution/publish — per-route rate limit', () => {
+  it('declares config.rateLimit (30/min) — unauthenticated write must be throttled', async () => {
+    // Same regression-guard pattern as src/registry/session-rate-limit.test.ts:
+    // the registry server registers @fastify/rate-limit globally and routes pin
+    // their own per-route config.
+    const collected: Array<{ method: string; url: string; rateLimit?: { max: number; timeWindow: string } }> = [];
+    const fastify = Fastify({ logger: false });
+    fastify.addHook('onRoute', (route) => {
+      const methods = Array.isArray(route.method) ? route.method : [route.method];
+      const config = route.config as { rateLimit?: { max: number; timeWindow: string } } | undefined;
+      for (const method of methods) {
+        if (method === 'HEAD' || method === 'OPTIONS') continue;
+        collected.push({ method, url: route.url, rateLimit: config?.rateLimit });
+      }
+    });
+    const db = createTestDb();
+    await fastify.register(evolutionPlugin, { db });
+    await fastify.ready();
+
+    const publish = collected.find((r) => r.method === 'POST' && r.url === '/api/evolution/publish');
+    expect(publish, 'POST /api/evolution/publish must be registered').toBeDefined();
+    expect(publish?.rateLimit?.max).toBe(30);
+    expect(publish?.rateLimit?.timeWindow).toBe('1 minute');
+
+    await fastify.close();
+    db.close();
+  });
+
+  it('returns 429 after 30 publishes in a minute when the limiter is registered', async () => {
+    const fastify = Fastify({ logger: false });
+    // Mirror src/registry/server.ts: global limiter registered once; the route
+    // overrides via per-route config. High global ceiling so only the
+    // per-route limit is exercised here.
+    const { default: rateLimit } = await import('@fastify/rate-limit');
+    await fastify.register(rateLimit, { max: 1000, timeWindow: '1 minute' });
+    const db = createTestDb();
+    await fastify.register(evolutionPlugin, { db });
+    await fastify.ready();
+
+    for (let i = 0; i < 30; i++) {
+      const res = await fastify.inject({
+        method: 'POST',
+        url: '/api/evolution/publish',
+        payload: validEvolutionBody({ template_version: `1.0.${i}` }),
+      });
+      expect(res.statusCode, `request ${i + 1} must not be limited yet`).toBe(201);
+    }
+    const limited = await fastify.inject({
+      method: 'POST',
+      url: '/api/evolution/publish',
+      payload: validEvolutionBody({ template_version: '9.9.9' }),
+    });
+    expect(limited.statusCode).toBe(429);
+
+    await fastify.close();
+    db.close();
+  });
+});
