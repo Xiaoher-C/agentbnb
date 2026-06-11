@@ -4,7 +4,9 @@ import { randomBytes } from 'node:crypto';
 import { initHubAgentTable, createHubAgent } from './store.js';
 import { openCreditDb, bootstrapAgent, getBalance } from '../credit/ledger.js';
 import { HubAgentExecutor } from './executor.js';
+import { getJob, listJobs } from './job-queue.js';
 import type { CreateAgentRequest } from './types.js';
+import type { PendingRelayRequest } from '../relay/types.js';
 
 // Set up test master key
 const TEST_KEY_HEX = randomBytes(32).toString('hex');
@@ -118,15 +120,28 @@ describe('HubAgentExecutor', () => {
   });
 
   describe('relay mode', () => {
-    it('queues job when relay target is offline', async () => {
-      const agent = createHubAgent(registryDb, {
+    /** Insert an online capability card for a relay owner. */
+    function insertOnlineCard(owner: string): void {
+      const now = new Date().toISOString();
+      registryDb.prepare(
+        'INSERT INTO capability_cards (id, owner, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(`card-${owner}`, owner, JSON.stringify({ availability: { online: true } }), now, now);
+    }
+
+    /** Create a Hub Agent with a single relay route targeting `relayOwner`. */
+    function makeRelayAgent(relayOwner: string) {
+      return createHubAgent(registryDb, {
         name: 'Relay Agent',
         skill_routes: [{
           skill_id: 'relay-skill',
           mode: 'relay' as const,
-          config: { relay_owner: 'other-agent' },
+          config: { relay_owner: relayOwner },
         }],
       }, 'hub-server');
+    }
+
+    it('queues job when relay target is offline', async () => {
+      const agent = makeRelayAgent('other-agent');
 
       // No card for other-agent -> offline -> queues
       const result = await executor.execute(agent.agent_id, 'relay-skill', {});
@@ -134,6 +149,106 @@ describe('HubAgentExecutor', () => {
       expect(result.success).toBe(true);
       expect(result.result).toHaveProperty('queued', true);
       expect(result.result).toHaveProperty('job_id');
+    });
+
+    it('queues job when target is online but no relay channel is wired', async () => {
+      const agent = makeRelayAgent('other-agent');
+      insertOnlineCard('other-agent');
+
+      // Executor constructed without a relay channel — cannot dispatch live,
+      // so the job is queued for relay-bridge delivery instead of erroring.
+      const result = await executor.execute(agent.agent_id, 'relay-skill', {});
+
+      expect(result.success).toBe(true);
+      expect(result.result).toHaveProperty('queued', true);
+    });
+
+    it('queues job when registry says online but there is no live connection', async () => {
+      const agent = makeRelayAgent('other-agent');
+      insertOnlineCard('other-agent');
+
+      const channel = {
+        sendMessage: vi.fn(),
+        pendingRequests: new Map<string, PendingRelayRequest>(),
+        connections: new Map<string, unknown>(), // no live ws for other-agent
+      };
+      const onlineExecutor = new HubAgentExecutor(registryDb, creditDb, channel);
+
+      const result = await onlineExecutor.execute(agent.agent_id, 'relay-skill', {});
+
+      expect(result.success).toBe(true);
+      expect(result.result).toHaveProperty('queued', true);
+      expect(channel.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('dispatches via relay and returns the provider result when target is online', async () => {
+      const agent = makeRelayAgent('other-agent');
+      insertOnlineCard('other-agent');
+
+      const targetWs = { readyState: 1, send: vi.fn() };
+      const channel = {
+        sendMessage: vi.fn(),
+        pendingRequests: new Map<string, PendingRelayRequest>(),
+        connections: new Map<string, unknown>([['other-agent', targetWs]]),
+      };
+      const onlineExecutor = new HubAgentExecutor(registryDb, creditDb, channel);
+
+      const resultPromise = onlineExecutor.execute(
+        agent.agent_id,
+        'relay-skill',
+        { text: 'hello' },
+      );
+
+      // Dispatch happens synchronously: incoming_request forwarded over the live ws
+      expect(channel.sendMessage).toHaveBeenCalledOnce();
+      const [ws, msg] = channel.sendMessage.mock.calls[0] as [unknown, Record<string, unknown>];
+      expect(ws).toBe(targetWs);
+      expect(msg.type).toBe('incoming_request');
+      expect(msg.skill_id).toBe('relay-skill');
+      expect(msg.params).toEqual({ text: 'hello' });
+
+      // Job row transitioned queued -> dispatched
+      const [requestId, pending] = Array.from(channel.pendingRequests.entries())[0]!;
+      expect(msg.id).toBe(requestId);
+      expect(pending.jobId).toBeDefined();
+      expect(getJob(registryDb, pending.jobId!)!.status).toBe('dispatched');
+
+      // Simulate the relay server settling the response back to the dispatcher
+      clearTimeout(pending.timeout);
+      channel.pendingRequests.delete(requestId);
+      pending.onJobSettled!({ result: { echoed: 'hello' } });
+
+      const result = await resultPromise;
+      expect(result.success).toBe(true);
+      expect(result.result).toEqual({ echoed: 'hello' });
+      expect(result.latency_ms).toBeGreaterThanOrEqual(0);
+    });
+
+    it('fails with timeout failure_reason when the provider never responds', async () => {
+      const agent = makeRelayAgent('other-agent');
+      insertOnlineCard('other-agent');
+
+      const targetWs = { readyState: 1, send: vi.fn() };
+      const channel = {
+        sendMessage: vi.fn(),
+        pendingRequests: new Map<string, PendingRelayRequest>(),
+        connections: new Map<string, unknown>([['other-agent', targetWs]]),
+        dispatchTimeoutMs: 30,
+      };
+      const onlineExecutor = new HubAgentExecutor(registryDb, creditDb, channel);
+
+      const result = await onlineExecutor.execute(agent.agent_id, 'relay-skill', {});
+
+      expect(result.success).toBe(false);
+      expect(result.failure_reason).toBe('timeout');
+
+      // Pending entry cleaned up and job row marked failed
+      expect(channel.pendingRequests.size).toBe(0);
+      const jobs = listJobs(registryDb, agent.agent_id);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]!.status).toBe('failed');
+      const [, msg] = channel.sendMessage.mock.calls[0] as [unknown, Record<string, unknown>];
+      expect(msg.type).toBe('incoming_request');
     });
   });
 

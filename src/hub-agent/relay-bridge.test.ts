@@ -4,8 +4,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { initJobQueue, insertJob, getJob, updateJobStatus } from './job-queue.js';
 import { initHubAgentTable, createHubAgent } from './store.js';
 import { openCreditDb, bootstrapAgent, getBalance } from '../credit/ledger.js';
-import { createRelayBridge, handleJobRelayResponse } from './relay-bridge.js';
+import { createRelayBridge, handleJobRelayResponse, dispatchJobAndWait } from './relay-bridge.js';
 import { holdEscrow } from '../credit/escrow.js';
+import type { PendingRelayRequest } from '../relay/types.js';
 
 // Set up test master key
 const TEST_KEY_HEX = randomBytes(32).toString('hex');
@@ -233,5 +234,190 @@ describe('Relay Bridge', () => {
     // NOT spendable balance, so balance is unchanged at 100 (Gap #1).
     const balance = getBalance(creditDb, 'requester-2');
     expect(balance).toBe(100);
+  });
+
+  describe('dispatchJobAndWait', () => {
+    /** Read the escrow row status directly for deterministic assertions. */
+    function escrowStatus(escrowId: string): string {
+      const row = creditDb
+        .prepare('SELECT status FROM credit_escrow WHERE id = ?')
+        .get(escrowId) as { status: string } | undefined;
+      return row?.status ?? 'missing';
+    }
+
+    it('marks job dispatched, sends incoming_request, and resolves with the provider result', async () => {
+      const targetWs = createMockWs();
+      const pendingRequests = new Map<string, PendingRelayRequest>();
+      const sendMessage = vi.fn();
+
+      const job = insertJob(registryDb, {
+        hub_agent_id: 'agent-d1',
+        skill_id: 'skill-d1',
+        requester_owner: 'requester-d1',
+        params: { text: 'hi' },
+        relay_owner: 'target-owner',
+      });
+
+      const outcomePromise = dispatchJobAndWait({
+        registryDb,
+        creditDb,
+        sendMessage,
+        pendingRequests,
+        targetWs,
+        job,
+        relayOwner: 'target-owner',
+      });
+
+      // Job transitioned queued -> dispatched synchronously
+      expect(getJob(registryDb, job.id)!.status).toBe('dispatched');
+
+      // incoming_request forwarded to the live target connection
+      expect(sendMessage).toHaveBeenCalledOnce();
+      const [ws, msg] = sendMessage.mock.calls[0] as [unknown, Record<string, unknown>];
+      expect(ws).toBe(targetWs);
+      expect(msg.type).toBe('incoming_request');
+      expect(msg.skill_id).toBe('skill-d1');
+      expect(msg.params).toEqual({ text: 'hi' });
+
+      // Pending entry registered with jobId + settlement callback
+      expect(pendingRequests.size).toBe(1);
+      const [requestId, pending] = Array.from(pendingRequests.entries())[0]!;
+      expect(msg.id).toBe(requestId);
+      expect(pending.jobId).toBe(job.id);
+      expect(typeof pending.onJobSettled).toBe('function');
+
+      // Simulate the relay server's relay_response handling contract:
+      // clear timers, drop pending, update job row, then notify the dispatcher.
+      clearTimeout(pending.timeout);
+      pendingRequests.delete(requestId);
+      handleJobRelayResponse({
+        registryDb,
+        creditDb,
+        jobId: job.id,
+        relayOwner: 'target-owner',
+        result: { answer: 42 },
+      });
+      pending.onJobSettled!({ result: { answer: 42 } });
+
+      const outcome = await outcomePromise;
+      expect(outcome.success).toBe(true);
+      expect(outcome.result).toEqual({ answer: 42 });
+      expect(getJob(registryDb, job.id)!.status).toBe('completed');
+    });
+
+    it('resolves with bad_execution when the provider returns an error', async () => {
+      const targetWs = createMockWs();
+      const pendingRequests = new Map<string, PendingRelayRequest>();
+      const sendMessage = vi.fn();
+
+      const job = insertJob(registryDb, {
+        hub_agent_id: 'agent-d2',
+        skill_id: 'skill-d2',
+        requester_owner: 'requester-d2',
+        params: {},
+        relay_owner: 'target-owner',
+      });
+
+      const outcomePromise = dispatchJobAndWait({
+        registryDb,
+        creditDb,
+        sendMessage,
+        pendingRequests,
+        targetWs,
+        job,
+        relayOwner: 'target-owner',
+      });
+
+      const [requestId, pending] = Array.from(pendingRequests.entries())[0]!;
+      clearTimeout(pending.timeout);
+      pendingRequests.delete(requestId);
+      handleJobRelayResponse({
+        registryDb,
+        creditDb,
+        jobId: job.id,
+        relayOwner: 'target-owner',
+        error: { code: -32603, message: 'Provider error' },
+      });
+      pending.onJobSettled!({ error: { code: -32603, message: 'Provider error' } });
+
+      const outcome = await outcomePromise;
+      expect(outcome.success).toBe(false);
+      expect(outcome.error).toBe('Provider error');
+      expect(outcome.failure_reason).toBe('bad_execution');
+      expect(getJob(registryDb, job.id)!.status).toBe('failed');
+    });
+
+    it('classifies provider timeout error messages as timeout failures', async () => {
+      const targetWs = createMockWs();
+      const pendingRequests = new Map<string, PendingRelayRequest>();
+      const sendMessage = vi.fn();
+
+      const job = insertJob(registryDb, {
+        hub_agent_id: 'agent-d3',
+        skill_id: 'skill-d3',
+        requester_owner: 'requester-d3',
+        params: {},
+        relay_owner: 'target-owner',
+      });
+
+      const outcomePromise = dispatchJobAndWait({
+        registryDb,
+        creditDb,
+        sendMessage,
+        pendingRequests,
+        targetWs,
+        job,
+        relayOwner: 'target-owner',
+      });
+
+      const [requestId, pending] = Array.from(pendingRequests.entries())[0]!;
+      clearTimeout(pending.timeout);
+      pendingRequests.delete(requestId);
+      pending.onJobSettled!({ error: { code: -32603, message: 'Skill timed out after 300000ms' } });
+
+      const outcome = await outcomePromise;
+      expect(outcome.success).toBe(false);
+      expect(outcome.failure_reason).toBe('timeout');
+    });
+
+    it('fails the job and releases escrow on dispatch timeout', async () => {
+      bootstrapAgent(creditDb, 'requester-d4', 100);
+      const escrowId = holdEscrow(creditDb, 'requester-d4', 10, 'card-d4');
+
+      const targetWs = createMockWs();
+      const pendingRequests = new Map<string, PendingRelayRequest>();
+      const sendMessage = vi.fn();
+
+      const job = insertJob(registryDb, {
+        hub_agent_id: 'agent-d4',
+        skill_id: 'skill-d4',
+        requester_owner: 'requester-d4',
+        params: {},
+        escrow_id: escrowId,
+        relay_owner: 'target-owner',
+      });
+
+      const outcome = await dispatchJobAndWait({
+        registryDb,
+        creditDb,
+        sendMessage,
+        pendingRequests,
+        targetWs,
+        job,
+        relayOwner: 'target-owner',
+        timeoutMs: 25,
+      });
+
+      expect(outcome.success).toBe(false);
+      expect(outcome.failure_reason).toBe('timeout');
+      expect(outcome.error).toContain('25');
+
+      const failed = getJob(registryDb, job.id);
+      expect(failed!.status).toBe('failed');
+
+      // Pending entry cleaned up and escrow refunded to the requester
+      expect(pendingRequests.size).toBe(0);
+      expect(escrowStatus(escrowId)).toBe('released');
+    });
   });
 });
