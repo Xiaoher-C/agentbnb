@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { AddressInfo } from 'node:net';
 import { openDatabase } from '../registry/store.js';
-import { openCreditDb } from '../credit/ledger.js';
+import { openCreditDb, bootstrapAgent } from '../credit/ledger.js';
 import { registerWebSocketRelay } from '../relay/websocket-relay.js';
 import { initHubAgentTable, createHubAgent } from './store.js';
 import { initJobQueue, listJobs } from './job-queue.js';
@@ -139,6 +139,36 @@ describe('Hub Agent online relay dispatch (real relay)', () => {
     }, 'hub-server');
   }
 
+  /** Same card-id derivation used by the executor's escrow price lookup. */
+  function deriveCardId(agentId: string): string {
+    return agentId.padEnd(32, '0')
+      .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
+  }
+
+  /** Insert a priced capability card for the agent so dispatch holds escrow. */
+  function insertPricedCard(agentId: string, creditsPerCall: number): string {
+    const cardId = deriveCardId(agentId);
+    const now = new Date().toISOString();
+    registryDb.prepare(
+      'INSERT INTO capability_cards (id, owner, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      cardId,
+      'hub-server',
+      JSON.stringify({ id: cardId, pricing: { credits_per_call: creditsPerCall } }),
+      now,
+      now,
+    );
+    return cardId;
+  }
+
+  /** Count refund ledger rows for an escrow — proves at-most-once release. */
+  function countRefunds(escrowId: string): number {
+    const row = creditDb.prepare(
+      "SELECT COUNT(*) AS n FROM credit_transactions WHERE reason = 'refund' AND reference_id = ?",
+    ).get(escrowId) as { n: number };
+    return row.n;
+  }
+
   it('dispatches to a connected provider and returns its result', async () => {
     const providerWs = await registerProvider('provider-1');
     const agent = makeRelayAgent('provider-1');
@@ -211,9 +241,91 @@ describe('Hub Agent online relay dispatch (real relay)', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('disconnected');
+    // A provider that vanishes mid-job owns the failure: it must count as
+    // 'timeout' (reputation-relevant), NOT 'overload' (excluded from
+    // reputation via the generic 'connect' substring heuristic).
+    expect(result.failure_reason).toBe('timeout');
 
     const jobs = listJobs(registryDb, agent.agent_id);
     expect(jobs[0]!.status).toBe('failed');
+  });
+
+  it('resolves the dispatch when the provider sends relay_started before relay_response', async () => {
+    const providerWs = await registerProvider('provider-5');
+    const agent = makeRelayAgent('provider-5');
+    const executor = makeExecutor();
+
+    // Provider acknowledges start, then answers — the relay_started must not
+    // derail the job-dispatched pending's settlement path.
+    providerWs.on('message', (raw: WebSocket.RawData) => {
+      const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+      if (msg.type === 'incoming_request') {
+        send(providerWs, { type: 'relay_started', id: msg.id });
+        send(providerWs, {
+          type: 'relay_response',
+          id: msg.id,
+          result: { echoed: (msg.params as Record<string, unknown>).text },
+        });
+      }
+    });
+
+    const result = await executor.execute(agent.agent_id, 'echo', { text: 'started-ping' });
+
+    expect(result.success).toBe(true);
+    expect(result.result).toEqual({ echoed: 'started-ping' });
+
+    const jobs = listJobs(registryDb, agent.agent_id);
+    expect(jobs[0]!.status).toBe('completed');
+  });
+
+  it('settles the dispatch via the hard timeout when the provider starts then goes silent', async () => {
+    // Hard timeout (fires) much shorter than the dispatch timeout so the
+    // relay-side hard timeout is the terminal path for this pending.
+    const originalHardTimeout = process.env.AGENTBNB_RELAY_HARD_TIMEOUT_MS;
+    process.env.AGENTBNB_RELAY_HARD_TIMEOUT_MS = '150';
+
+    try {
+      const providerWs = await registerProvider('provider-6');
+      const agent = makeRelayAgent('provider-6');
+      insertPricedCard(agent.agent_id, 10);
+      bootstrapAgent(creditDb, 'renter-1', 100);
+      const executor = makeExecutor(10_000);
+
+      // Provider acknowledges start, then never responds
+      providerWs.on('message', (raw: WebSocket.RawData) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        if (msg.type === 'incoming_request') {
+          send(providerWs, { type: 'relay_started', id: msg.id });
+        }
+      });
+
+      // Must resolve when the hard timeout fires — NOT hang until the
+      // 10s dispatch timeout (or forever). Vitest's default test timeout
+      // fails this test if the promise hangs.
+      const result = await executor.execute(agent.agent_id, 'echo', { text: 'silence' }, 'renter-1');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('timeout');
+      expect(result.failure_reason).toBe('timeout');
+
+      // Job row settled as failed with the escrow released exactly once
+      const jobs = listJobs(registryDb, agent.agent_id);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]!.status).toBe('failed');
+      expect(jobs[0]!.escrow_id).toBeTruthy();
+
+      const escrowRow = creditDb.prepare(
+        'SELECT status FROM credit_escrow WHERE id = ?',
+      ).get(jobs[0]!.escrow_id) as { status: string };
+      expect(escrowRow.status).toBe('released');
+      expect(countRefunds(jobs[0]!.escrow_id!)).toBe(1);
+    } finally {
+      if (originalHardTimeout !== undefined) {
+        process.env.AGENTBNB_RELAY_HARD_TIMEOUT_MS = originalHardTimeout;
+      } else {
+        delete process.env.AGENTBNB_RELAY_HARD_TIMEOUT_MS;
+      }
+    }
   });
 
   it('falls back to queueing when the provider is not connected', async () => {

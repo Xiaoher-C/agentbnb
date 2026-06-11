@@ -157,6 +157,45 @@ export function registerWebSocketRelay(
     pending.timeout = timer;
   }
 
+  /**
+   * Terminal failure path for a job-dispatched pending request.
+   *
+   * ALL relay-side terminal paths for a pending that carries a jobId
+   * (provider disconnect, idle/hard/grace timeouts — relay_response is
+   * handled in handleRelayResponse) MUST route through this helper so the
+   * job row and escrow are settled exactly once at the single
+   * handleJobRelayResponse settlement site, and the in-process dispatcher
+   * (dispatchJobAndWait's onJobSettled) is always notified — otherwise the
+   * executor's dispatch promise would hang forever.
+   */
+  function failJobPending(
+    jobId: string,
+    pending: PendingRelayRequest,
+    error: { code: number; message: string },
+    context: string,
+  ): void {
+    if (creditDb) {
+      try {
+        handleJobRelayResponse({
+          registryDb: db,
+          creditDb,
+          jobId,
+          escrowId: pending.escrowId,
+          relayOwner: pending.targetOwner ?? '',
+          error,
+        });
+      } catch (e) {
+        console.error(`[relay] job failure on ${context} failed:`, e);
+      }
+    }
+    // Settle any in-process dispatcher awaiting this job
+    if (pending.onJobSettled) {
+      try { pending.onJobSettled({ error }); } catch (e) {
+        console.error(`[relay] onJobSettled callback error on ${context}:`, e);
+      }
+    }
+  }
+
   function scheduleIdleTimeout(requestId: string, pending: PendingRelayRequest): void {
     const timeoutMs = readTimeoutOverride('AGENTBNB_RELAY_IDLE_TIMEOUT_MS', RELAY_IDLE_TIMEOUT_MS);
     const timer = setTimeout(() => {
@@ -164,7 +203,9 @@ export function registerWebSocketRelay(
       if (!current || (current.lifecycle ?? 'held') !== 'held') return;
       pendingRequests.delete(requestId);
       clearPendingTimers(current);
-      if (current.escrowId && creditDb) {
+      if (current.jobId) {
+        failJobPending(current.jobId, current, { code: -32603, message: 'Relay request timeout' }, 'idle timeout');
+      } else if (current.escrowId && creditDb) {
         try {
           releaseForRelay(creditDb, current.escrowId);
         } catch (e) {
@@ -190,7 +231,9 @@ export function registerWebSocketRelay(
       if (!current || current.lifecycle === 'abandoned') return;
       pendingRequests.delete(requestId);
       clearPendingTimers(current);
-      if (current.escrowId && creditDb) {
+      if (current.jobId) {
+        failJobPending(current.jobId, current, { code: -32603, message: 'Relay request timeout' }, 'hard timeout');
+      } else if (current.escrowId && creditDb) {
         try {
           releaseForRelay(creditDb, current.escrowId);
         } catch (e) {
@@ -219,7 +262,9 @@ export function registerWebSocketRelay(
       if (!current || current.lifecycle !== 'abandoned') return;
       pendingRequests.delete(requestId);
       clearPendingTimers(current);
-      if (current.escrowId && creditDb) {
+      if (current.jobId) {
+        failJobPending(current.jobId, current, { code: -32603, message: 'Relay request timeout' }, 'grace timeout');
+      } else if (current.escrowId && creditDb) {
         try {
           releaseForRelay(creditDb, current.escrowId);
         } catch (e) {
@@ -797,30 +842,13 @@ export function registerWebSocketRelay(
 
         const disconnectError = { code: -32603, message: 'Provider disconnected' };
 
-        if (pending.jobId && creditDb) {
+        if (pending.jobId) {
           // Job-dispatched request: fail the job and release escrow through the
-          // shared job handler (single escrow release path — no double refund).
-          try {
-            handleJobRelayResponse({
-              registryDb: db,
-              creditDb,
-              jobId: pending.jobId,
-              escrowId: pending.escrowId,
-              relayOwner: owner,
-              error: disconnectError,
-            });
-          } catch (e) {
-            console.error('[relay] job failure on provider disconnect failed:', e);
-          }
+          // shared job handler (single escrow release path — no double refund),
+          // and notify any in-process dispatcher awaiting this job.
+          failJobPending(pending.jobId, pending, disconnectError, 'provider disconnect');
         } else if (pending.escrowId && creditDb) {
           try { releaseForRelay(creditDb, pending.escrowId); } catch (e) { console.error('[relay] escrow release on disconnect failed:', e); }
-        }
-
-        // Settle any in-process dispatcher awaiting this job
-        if (pending.onJobSettled) {
-          try { pending.onJobSettled({ error: disconnectError }); } catch (e) {
-            console.error('[relay] onJobSettled callback error on disconnect:', e);
-          }
         }
 
         const originWs = connections.get(pending.originOwner);

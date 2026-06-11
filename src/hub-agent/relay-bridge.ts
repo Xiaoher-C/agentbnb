@@ -100,12 +100,20 @@ export function createRelayBridge(opts: RelayBridgeOptions): RelayBridge {
         const pending = pendingRequests.get(requestId);
         if (pending) {
           pendingRequests.delete(requestId);
-          // Timeout: mark job failed, release escrow
-          updateJobStatus(registryDb, job.id, 'failed', JSON.stringify({ error: 'dispatch timeout' }));
-          if (job.escrow_id) {
-            try { releaseForRelay(creditDb, job.escrow_id); } catch (e) {
-              console.error('[relay-bridge] escrow release on timeout failed:', e);
-            }
+          // Timeout: settle the job row + escrow through the single
+          // handleJobRelayResponse settlement site (job → failed, escrow
+          // released exactly once), same as every relay-side terminal path.
+          try {
+            handleJobRelayResponse({
+              registryDb,
+              creditDb,
+              jobId: job.id,
+              escrowId: job.escrow_id ?? undefined,
+              relayOwner: owner,
+              error: { error: 'dispatch timeout' },
+            });
+          } catch (e) {
+            console.error('[relay-bridge] job settlement on dispatch timeout failed:', e);
           }
         }
       }, JOB_DISPATCH_TIMEOUT_MS);
@@ -278,12 +286,20 @@ export async function dispatchJobAndWait(opts: DispatchJobOptions): Promise<JobD
       if (!pending) return; // Already settled by the relay
       pendingRequests.delete(requestId);
 
-      // Timeout: mark job failed, release escrow (same shape as relay-bridge)
-      updateJobStatus(registryDb, job.id, 'failed', JSON.stringify({ error: 'dispatch timeout' }));
-      if (job.escrow_id) {
-        try { releaseForRelay(creditDb, job.escrow_id); } catch (e) {
-          console.error('[relay-bridge] escrow release on dispatch timeout failed:', e);
-        }
+      // Timeout: settle the job row + escrow through the single
+      // handleJobRelayResponse settlement site (job → failed, escrow
+      // released exactly once), same as every relay-side terminal path.
+      try {
+        handleJobRelayResponse({
+          registryDb,
+          creditDb,
+          jobId: job.id,
+          escrowId: job.escrow_id ?? undefined,
+          relayOwner,
+          error: { error: 'dispatch timeout' },
+        });
+      } catch (e) {
+        console.error('[relay-bridge] job settlement on dispatch timeout failed:', e);
       }
       resolve({
         success: false,
@@ -299,6 +315,11 @@ export async function dispatchJobAndWait(opts: DispatchJobOptions): Promise<JobD
       targetOwner: relayOwner,
       jobId: job.id,
       onJobSettled: (outcome: JobRelayOutcome) => {
+        // Defensive: clear the dispatch timer here (idempotent) instead of
+        // relying solely on the relay server's clear→settle→callback
+        // ordering, so a future ordering change cannot let the timer fire
+        // again after the job has already settled.
+        clearTimeout(timeout);
         // Job row + escrow already settled by the relay before this callback.
         if (outcome.error !== undefined) {
           const message = outcome.error.message;
