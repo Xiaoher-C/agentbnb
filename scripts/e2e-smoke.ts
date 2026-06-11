@@ -22,6 +22,18 @@
  * NOTE: console output is the contract of this script (CI log + exit code),
  * so direct console.log use here is intentional — this is a script, not
  * production server code.
+ *
+ * RATE-LIMIT INTERPLAY (feat/m0-route-hardening): POST /api/sessions carries
+ * a 10-requests/min per-IP limit (RATE_LIMIT_CREATE in
+ * src/registry/session-routes.ts), enforced in the onRequest phase BEFORE
+ * identity verification — so EVERY create attempt from this smoke counts,
+ * including the unauthenticated / garbage-signature fuzz variants. The whole
+ * run finishes from a single IP in well under one minute, so all creates land
+ * in the same window. guardSessionCreate() below therefore caps this run at
+ * 8 session-creates (2/10 headroom) and fails fast if a future edit would
+ * push the smoke into 429 territory. If you trip it, reuse an existing
+ * session for the new assertion instead of creating another one — and never
+ * weaken the production limit to make the smoke fit.
  */
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,6 +53,35 @@ process.env['AGENTBNB_DIR'] = DATA_DIR;
 
 /** Hard runtime ceiling — the whole smoke must finish well under this. */
 const WATCHDOG_MS = 90_000;
+
+/**
+ * SELF-GUARD against the per-IP session-create rate limit (see the header
+ * note): every POST /api/sessions this script issues — signed, unsigned, or
+ * raw-fetch fuzz — must pass through guardSessionCreate(). Budget 8 leaves
+ * 2/10 headroom under RATE_LIMIT_CREATE so the smoke can never flake into a
+ * 429 when run against a route-hardened server.
+ */
+const SESSION_CREATE_BUDGET = 8;
+let sessionCreateCount = 0;
+
+/** Fails the run fast if the session-create budget would be exceeded. */
+function guardSessionCreate(): void {
+  sessionCreateCount += 1;
+  if (sessionCreateCount > SESSION_CREATE_BUDGET) {
+    throw new Error(
+      'smoke session-create budget exceeded (8/10 rate-limit headroom) — see RATE_LIMIT_CREATE in session-routes.ts',
+    );
+  }
+}
+
+/**
+ * Teardown actions registered by main() (server + DB handles). Run by the
+ * shared .finally() in the entry block so cleanup happens on EVERY exit path
+ * — success, thrown error, or watchdog expiry. (The watchdog previously
+ * called process.exit(1) directly, skipping cleanup and leaking TEMP_ROOT
+ * plus the open handles.)
+ */
+const teardowns: Array<() => void> = [];
 
 // ---------------------------------------------------------------------------
 // Step harness
@@ -146,6 +187,13 @@ async function main(): Promise<void> {
   const registryDb: DatabaseT.Database = openDatabase(join(DATA_DIR, 'registry.db'));
   const creditDb: DatabaseT.Database = openCreditDb(join(DATA_DIR, 'credit.db'));
   const { server } = createRegistryServer({ registryDb, creditDb, silent: true });
+  // Registered (not inlined at the end of main) so the shared .finally()
+  // releases these handles even when the run aborts mid-way.
+  teardowns.push(
+    () => void server.close(),
+    () => registryDb.close(),
+    () => creditDb.close(),
+  );
   await server.listen({ port: 0, host: '127.0.0.1' });
   const port = (server.server.address() as AddressInfo).port;
   const base = `http://127.0.0.1:${port}`;
@@ -160,6 +208,7 @@ async function main(): Promise<void> {
     path: string,
     body: unknown | null,
   ): Promise<HttpResult> {
+    if (method === 'POST' && path === '/api/sessions') guardSessionCreate();
     const headers = signRequest(method, path, body, id.privateKey, id.publicKeyHex);
     const init: RequestInit = {
       method,
@@ -174,6 +223,7 @@ async function main(): Promise<void> {
 
   /** Unsigned request — used for public reads and the no-auth fuzz. */
   async function plainFetch(method: string, path: string, body?: unknown): Promise<HttpResult> {
+    if (method === 'POST' && path === '/api/sessions') guardSessionCreate();
     const init: RequestInit = { method };
     if (body !== undefined) {
       init.headers = { 'Content-Type': 'application/json' };
@@ -516,7 +566,12 @@ async function main(): Promise<void> {
       session2, shareToken2, endOutcome2, String(end.json.escrow_id ?? ''), String(end.json.ended_at ?? ''),
     );
     const goodSig = signEscrowReceipt(claim2, renter.privateKey);
-    const tampered = goodSig.slice(0, -1) + (goodSig.slice(-1) === 'A' ? 'B' : 'A');
+    // Tamper the FIRST char — always 6 significant bits in base64url. Flipping
+    // the LAST char was a ~25% flake: a 64-byte Ed25519 signature leaves only
+    // the top 2 bits of the 86th base64url char significant, so an 'A'↔'B'
+    // flip there often decodes to the SAME bytes and the "tampered" receipt
+    // still verified (observed: tampered → 201).
+    const tampered = (goodSig.startsWith('A') ? 'B' : 'A') + goodSig.slice(1);
     const tamper = await signedFetch(renter, 'POST', `/api/sessions/${session2}/receipt`, {
       renter_signature: tampered,
       renter_public_key: renter.publicKeyHex,
@@ -649,6 +704,22 @@ async function main(): Promise<void> {
       .prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM credit_escrow WHERE status IN ('held','started','progressing','abandoned')")
       .get() as { s: number }).s;
     const sumVoucherRemaining = (creditDb.prepare('SELECT COALESCE(SUM(remaining), 0) AS s FROM demand_vouchers').get() as { s: number }).s;
+    // sumMinted enumerates ONLY the credit_transactions.reason values that
+    // CREATE new ledger value (src/credit/ledger.ts, src/credit/escrow.ts):
+    //   IN  'bootstrap'       — grant mints spendable balance from nothing
+    //   IN  'provider_bonus'  — early-provider top-up minted at settle time
+    //                           (extra value, not paid out of the escrow)
+    //   IN  'remote_earning'  — value minted locally to mirror a remote ledger
+    // Excluded reasons only MOVE existing value between owners/pools, so
+    // counting them would double-count the conservation RHS:
+    //   OUT 'voucher_hold' / 'escrow_hold'   — voucher/balance → in-flight escrow
+    //   OUT 'settlement' / 'escrow_release'  — escrow → provider balance
+    //   OUT 'refund'                         — escrow → renter voucher/balance
+    //   OUT 'network_fee'                    — escrow → platform_treasury
+    //   OUT 'voucher_settlement' / 'remote_settlement_confirmed' — bookkeeping
+    // Voucher ISSUANCE is a mint too, but it is counted via
+    // demand_vouchers.amount (sumVouchersIssued below), not via
+    // credit_transactions — vouchers mint headroom, not balance.
     const sumMinted = (creditDb
       .prepare("SELECT COALESCE(SUM(amount), 0) AS s FROM credit_transactions WHERE reason IN ('bootstrap','provider_bonus','remote_earning')")
       .get() as { s: number }).s;
@@ -692,6 +763,7 @@ async function main(): Promise<void> {
       duration_min: 10,
       budget_credits: 5,
     };
+    // The reused sessionId is intentionally already SETTLED: auth runs first, so 403 (requireVerifiedParticipant) before 409 (status check) is the asserted contract.
     const routes: MutationRoute[] = [
       { label: 'create', path: '/api/sessions', body: validCreateBody, sessionScoped: false },
       { label: 'end', path: `/api/sessions/${sessionId}/end`, body: { end_reason: 'completed' }, sessionScoped: true },
@@ -719,6 +791,9 @@ async function main(): Promise<void> {
         init.headers = { ...headers, 'Content-Type': 'application/json' };
         init.body = JSON.stringify(route.body);
       }
+      // Raw fetch bypasses the signedFetch/plainFetch helpers, so the
+      // session-create budget guard must be applied here explicitly.
+      if (route.path === '/api/sessions') guardSessionCreate();
       const garbage = await toHttpResult(await fetch(base + route.path, init));
       c.expect(
         garbage.status === 401 || garbage.status === 403,
@@ -737,38 +812,53 @@ async function main(): Promise<void> {
     c.report('unauth-fuzz-mutations', `${routes.length} mutation routes reject unauthenticated + forged + stranger calls`);
   }
 
-  // -------------------------------------------------------------------------
-  // Teardown
-  // -------------------------------------------------------------------------
-  await server.close();
-  registryDb.close();
-  creditDb.close();
+  // Teardown (server/DB close + temp-dir removal) happens in the shared
+  // .finally() of the entry block below, so it is the same path on success,
+  // error, and watchdog expiry.
 }
 
 // ---------------------------------------------------------------------------
 // Entry — watchdog, teardown, exit code
 // ---------------------------------------------------------------------------
-const watchdog = setTimeout(() => {
-  // eslint-disable-next-line no-console
-  console.error(`FAIL smoke — watchdog: run exceeded ${WATCHDOG_MS / 1000}s`);
-  process.exit(1);
-}, WATCHDOG_MS);
+// The watchdog must NOT call process.exit() directly: that would skip the
+// .finally() below, leaking TEMP_ROOT and the open server/DB handles. It only
+// sets a flag + logs; resolving the raced promise hands control to the shared
+// finally path, which always tears down and computes the exit code.
+let watchdogFired = false;
+let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+const watchdogTripped = new Promise<void>((resolve) => {
+  watchdogTimer = setTimeout(() => {
+    watchdogFired = true;
+    // eslint-disable-next-line no-console
+    console.error(`FAIL smoke — watchdog: run exceeded ${WATCHDOG_MS / 1000}s`);
+    resolve();
+  }, WATCHDOG_MS);
+});
 
 const startedAt = Date.now();
-main()
+Promise.race([main(), watchdogTripped])
   .catch((err: unknown) => {
     step('unhandled-error', false, err instanceof Error ? (err.stack ?? err.message) : String(err));
   })
   .finally(() => {
-    clearTimeout(watchdog);
+    if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
+    for (const teardown of teardowns) {
+      try {
+        teardown();
+      } catch {
+        // best-effort — teardown must never mask the run's real exit code
+      }
+    }
     rmSync(TEMP_ROOT, { recursive: true, force: true });
     const failed = results.filter((r) => !r.ok);
+    const anyFailed = failed.length > 0;
     const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const failureNames = [...failed.map((f) => f.name), ...(watchdogFired ? ['watchdog'] : [])];
     // eslint-disable-next-line no-console
     console.log(
-      failed.length === 0
+      failureNames.length === 0
         ? `SMOKE PASS — ${results.length} steps in ${seconds}s`
-        : `SMOKE FAIL — ${failed.length}/${results.length} steps failed in ${seconds}s: ${failed.map((f) => f.name).join(', ')}`,
+        : `SMOKE FAIL — ${failureNames.length}/${results.length} steps failed in ${seconds}s: ${failureNames.join(', ')}`,
     );
-    process.exit(failed.length === 0 ? 0 : 1);
+    process.exit(watchdogFired || anyFailed ? 1 : 0);
   });
