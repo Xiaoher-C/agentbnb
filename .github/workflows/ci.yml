@@ -47,5 +47,11 @@ jobs:
       - name: Test (backend)
         run: pnpm run test:run
 
+      - name: Smoke (live-server money loop)
+        # Boots a real registry+credit server on fresh temp DBs and drives the
+        # full rental money loop over HTTP — see scripts/e2e-smoke.ts and
+        # docs/verification/e2e-smoke-2026-06-07.md for the methodology.
+        run: pnpm smoke
+
       - name: Test (hub)
         run: cd hub && pnpm run test
