@@ -52,6 +52,25 @@ describe('createRegistryServer', () => {
     await server.close();
   });
 
+  it('GET /privacy returns the public privacy policy HTML without auth', async () => {
+    const { server } = createRegistryServer({ registryDb: db, silent: true });
+    await server.ready();
+
+    const response = await server.inject({ method: 'GET', url: '/privacy' });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['content-type']).toContain('text/html; charset=utf-8');
+    expect(response.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect(response.payload).toContain('指揮塔隱私政策');
+    expect(response.payload).toContain('APNs push token');
+    expect(response.payload).toContain('ak.chen2009@gmail.com');
+
+    const trailingSlash = await server.inject({ method: 'GET', url: '/privacy/' });
+    expect(trailingSlash.statusCode).toBe(200);
+
+    await server.close();
+  });
+
   // Test 2: GET /cards with no cards returns empty paginated result
   it('GET /cards with no cards returns empty paginated result', async () => {
     const { server } = createRegistryServer({ registryDb: db, silent: true });

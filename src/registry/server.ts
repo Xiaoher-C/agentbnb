@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
@@ -21,6 +21,7 @@ import { cardRoutesPlugin } from './card-routes.js';
 import { ownerRoutesPlugin } from './owner-routes.js';
 import { skillRoutesPlugin } from './skill-routes.js';
 import { sessionRoutesPlugin } from './session-routes.js';
+import { PRIVACY_POLICY_CSP, PRIVACY_POLICY_HTML } from './privacy-policy.js';
 import feedbackPlugin from '../feedback/api.js';
 import evolutionPlugin from '../evolution/api.js';
 
@@ -119,6 +120,18 @@ export function createRegistryServer(opts: RegistryServerOptions): RegistryServe
 
   // Register WebSocket support for relay
   void server.register(fastifyWebsocket);
+
+  const sendPrivacyPolicy = async (_request: FastifyRequest, reply: FastifyReply) => {
+    return reply
+      .header('Content-Type', 'text/html; charset=utf-8')
+      .header('Content-Security-Policy', PRIVACY_POLICY_CSP)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Referrer-Policy', 'strict-origin-when-cross-origin')
+      .send(PRIVACY_POLICY_HTML);
+  };
+
+  server.get('/privacy', sendPrivacyPolicy);
+  server.get('/privacy/', sendPrivacyPolicy);
 
   // Register WebSocket relay — agents connect via /ws for zero-config networking
   // Pass creditDb so relay enforces credit hold/settle/release on every request
