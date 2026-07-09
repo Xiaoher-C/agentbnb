@@ -63,7 +63,10 @@ export interface RegistryServerResult {
 export function createRegistryServer(opts: RegistryServerOptions): RegistryServerResult {
   const { registryDb: db, silent = false } = opts;
 
-  const server = Fastify({ logger: !silent });
+  // trustProxy: production runs behind the Fly.io edge proxy, which forwards the real
+  // client in X-Forwarded-For — without this, request.ip is the proxy address and every
+  // per-IP rate-limit bucket collapses into one shared bucket.
+  const server = Fastify({ logger: !silent, trustProxy: true });
 
   // Register OpenAPI / Swagger — MUST be registered before any routes
   void server.register(swagger, {

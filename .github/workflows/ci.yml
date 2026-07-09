@@ -44,6 +44,12 @@ jobs:
       - name: Lint
         run: pnpm run lint
 
+      - name: Route-auth audit
+        # Security fixture: boots the real registry server and fails if any
+        # registered route is missing from docs/route-auth-manifest.json
+        # (unclassified) or the manifest lists a route that no longer exists.
+        run: pnpm audit:routes
+
       - name: Test (backend)
         run: pnpm run test:run
 

@@ -39,6 +39,25 @@ const DEFAULT_PAGE_LIMIT = 50;
 const MAX_PAGE_LIMIT = 200;
 
 /**
+ * Per-route rate-limit policy (per-IP, enforced by the globally registered
+ * `@fastify/rate-limit` in `src/registry/server.ts` — same pattern as
+ * `credit-routes.ts` / `identity-routes.ts` / `skill-routes.ts`):
+ *
+ * - session creation is the most abusable mutation → tightest limit
+ * - other mutations (threads, end, rating, receipt, files) → moderate
+ * - authenticated reads → generous (UI polling)
+ * - the no-auth public outcome read (`GET /o/:share_token`) → capped so
+ *   share tokens cannot be enumerated by brute force
+ *
+ * The limiter runs in the onRequest phase, BEFORE identity verification, so
+ * unauthenticated probing is throttled too.
+ */
+const RATE_LIMIT_CREATE = { max: 10, timeWindow: '1 minute' };
+const RATE_LIMIT_MUTATION = { max: 30, timeWindow: '1 minute' };
+const RATE_LIMIT_READ = { max: 120, timeWindow: '1 minute' };
+const RATE_LIMIT_PUBLIC_OUTCOME = { max: 60, timeWindow: '1 minute' };
+
+/**
  * Credits charged per completed task thread (rental-build-map §1.3.B). Loaded
  * once from the session config so the rate is config-driven; "tasks done" is
  * the unit of spend for the rental money loop. The per-thread-complete handler
@@ -495,33 +514,6 @@ function getSessionFilesDir(sessionId: string): string {
 }
 
 /**
- * Extracts the caller DID from a request.
- *
- * Accepts (in priority order):
- *   - `x-agent-did: <did>` header (preferred — used by Hub WS clients)
- *   - `x-agent-id: <id>` header (used by Hub authedFetch — DID auth flow)
- *   - `Authorization: Bearer <did>` (legacy — UCAN/JWT may live here in v2)
- *
- * Returns `null` when no DID can be parsed. Callers must enforce policy.
- */
-function extractCallerDid(request: FastifyRequest): string | null {
-  const headerDid = request.headers['x-agent-did'];
-  if (typeof headerDid === 'string' && headerDid.length > 0) {
-    return headerDid;
-  }
-  const headerAgentId = request.headers['x-agent-id'];
-  if (typeof headerAgentId === 'string' && headerAgentId.length > 0) {
-    return headerAgentId;
-  }
-  const authz = request.headers.authorization;
-  if (typeof authz === 'string' && authz.startsWith('Bearer ')) {
-    const value = authz.slice('Bearer '.length).trim();
-    if (value.length > 0) return value;
-  }
-  return null;
-}
-
-/**
  * Computes the set of identity strings that a verified caller may legitimately
  * present as a session participant.
  *
@@ -856,6 +848,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions — create a new rental session record
   fastify.post('/api/sessions', {
+    config: { rateLimit: RATE_LIMIT_CREATE },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Create a new rental session (ADR-022 / ADR-023)',
@@ -993,6 +986,7 @@ export async function sessionRoutesPlugin(
   // Registered BEFORE the `:id` param route so the literal `list` segment is
   // matched deterministically.
   fastify.get('/api/sessions/list', {
+    config: { rateLimit: RATE_LIMIT_READ },
     schema: {
       tags: ['rental-sessions'],
       summary: 'List rental sessions where the authed identity participates',
@@ -1007,9 +1001,14 @@ export async function sessionRoutesPlugin(
       },
     },
   }, async (request, reply) => {
-    const callerDid = extractCallerDid(request);
-    if (!callerDid) {
-      return reply.code(401).send({ error: 'Caller identity required (x-agent-did, x-agent-id, or Bearer)' });
+    // Listing requires FULL Ed25519 signature verification — the previous
+    // unsigned x-agent-did/x-agent-id/Bearer claim let ANY caller enumerate
+    // another identity's sessions (and harvest their share_tokens). Same gate
+    // as the other signed session routes (`requireVerifiedParticipant`,
+    // POST /api/sessions); this surface has no Bearer fallback.
+    const auth = await tryVerifyIdentity(request, { agentDb: db });
+    if (!auth.valid) {
+      return reply.code(401).send({ error: 'Verified identity required', reason: auth.reason });
     }
 
     const query = (request.query ?? {}) as {
@@ -1023,20 +1022,28 @@ export async function sessionRoutesPlugin(
     const limit = Math.min(query.limit ?? DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
     const decoded = decodeListCursor(query.cursor);
 
-    // Privacy contract (ADR-024): every query is scoped to the authed
+    // The participant columns store mixed identity forms (§2.4): `renter_did`
+    // is the canonical 16-hex agentId, while older rows may carry the Hub
+    // `agent-<hex>` form or a legacy owner string in `owner_did`. Expand the
+    // verified agentId into its unique alias set — the same mapping
+    // `requireVerifiedParticipant` uses.
+    const aliases = [...callerIdentityAliases(db, auth.agentId)];
+    const aliasPlaceholders = aliases.map(() => '?').join(', ');
+
+    // Privacy contract (ADR-024): every query is scoped to the verified
     // identity — a caller can never read sessions they did not participate in.
     const whereClauses: string[] = [];
     const params: Array<string | number> = [];
 
     if (role === 'renter') {
-      whereClauses.push('renter_did = ?');
-      params.push(callerDid);
+      whereClauses.push(`renter_did IN (${aliasPlaceholders})`);
+      params.push(...aliases);
     } else if (role === 'owner') {
-      whereClauses.push('owner_did = ?');
-      params.push(callerDid);
+      whereClauses.push(`owner_did IN (${aliasPlaceholders})`);
+      params.push(...aliases);
     } else {
-      whereClauses.push('(renter_did = ? OR owner_did = ?)');
-      params.push(callerDid, callerDid);
+      whereClauses.push(`(renter_did IN (${aliasPlaceholders}) OR owner_did IN (${aliasPlaceholders}))`);
+      params.push(...aliases, ...aliases);
     }
 
     if (status === 'active') {
@@ -1104,6 +1111,7 @@ export async function sessionRoutesPlugin(
 
   // GET /api/sessions/:id — read session metadata
   fastify.get('/api/sessions/:id', {
+    config: { rateLimit: RATE_LIMIT_READ },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Read a rental session by id',
@@ -1123,6 +1131,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/end — terminate + build outcome
   fastify.post('/api/sessions/:id/end', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'End a rental session and persist its outcome page',
@@ -1254,6 +1263,7 @@ export async function sessionRoutesPlugin(
 
   // GET /api/sessions/:id/outcome — outcome snapshot (auth required, fresh build if not yet cached)
   fastify.get('/api/sessions/:id/outcome', {
+    config: { rateLimit: RATE_LIMIT_READ },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Read the outcome page snapshot for a session',
@@ -1280,6 +1290,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/rating — submit renter rating
   fastify.post('/api/sessions/:id/rating', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Submit a renter rating for a completed session',
@@ -1330,6 +1341,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/receipt — renter co-signs the settled boundary facts
   fastify.post('/api/sessions/:id/receipt', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Submit the renter-attested Verified Outcome Receipt (ADR-024)',
@@ -1472,6 +1484,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/threads — open a task thread
   fastify.post('/api/sessions/:id/threads', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Open a task thread within a session',
@@ -1508,6 +1521,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/threads/:tid/complete — mark thread complete
   fastify.post('/api/sessions/:id/threads/:tid/complete', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Mark a task thread as completed',
@@ -1569,6 +1583,7 @@ export async function sessionRoutesPlugin(
 
   // GET /api/sessions/:id/messages — paginated message read (verified participant only)
   fastify.get('/api/sessions/:id/messages', {
+    config: { rateLimit: RATE_LIMIT_READ },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Read paginated session messages (cursor-based)',
@@ -1628,6 +1643,7 @@ export async function sessionRoutesPlugin(
 
   // POST /api/sessions/:id/files — multipart file upload (verified participant only)
   fastify.post('/api/sessions/:id/files', {
+    config: { rateLimit: RATE_LIMIT_MUTATION },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Upload a file scoped to a rental session',
@@ -1709,6 +1725,7 @@ export async function sessionRoutesPlugin(
 
   // GET /api/sessions/:id/files/:file_id — stream a stored file (verified participant only)
   fastify.get('/api/sessions/:id/files/:file_id', {
+    config: { rateLimit: RATE_LIMIT_READ },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Download a file from a rental session',
@@ -1754,6 +1771,9 @@ export async function sessionRoutesPlugin(
 
   // GET /o/:share_token — public outcome read (no auth)
   fastify.get('/o/:share_token', {
+    // No auth on this route — the per-IP cap is the only thing standing
+    // between an attacker and brute-force share-token enumeration.
+    config: { rateLimit: RATE_LIMIT_PUBLIC_OUTCOME },
     schema: {
       tags: ['rental-sessions'],
       summary: 'Public outcome page read by share token (no auth)',

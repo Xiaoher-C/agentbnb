@@ -1,0 +1,98 @@
+{
+  "description": "Security fixture: checked-in inventory of every route the registry server (src/registry/server.ts createRegistryServer) registers, each classified by the MINIMUM auth its handler enforces. Classes: 'anon' = reachable without any cryptographic identity; 'signed' = Ed25519 signed identity headers required (tryVerifyIdentity / identityAuthPlugin), possibly with an operator Bearer token as an alternative; 'admin' = operator token only (ownerApiKey / ADMIN_TOKEN). Verified against the live route table by scripts/audit-route-auth.ts (pnpm audit:routes) — the audit fails CI when a registered route is unclassified here, or when a non-optional entry here no longer exists. Entries with 'optional': true register conditionally (hub static assets only exist when hub/dist is built). When you ADD a route: classify it here by READING its handler, never by guessing.",
+  "routes": [
+    { "method": "GET", "path": "/health", "auth": "anon", "note": "Liveness probe (server.ts)." },
+    { "method": "GET", "path": "/", "auth": "anon", "optional": true, "note": "Redirect to /hub/ — registered only when hub/dist is built (server.ts)." },
+    { "method": "GET", "path": "/hub", "auth": "anon", "optional": true, "note": "Redirect to /hub/ — registered only when hub/dist is built (server.ts)." },
+    { "method": "GET", "path": "/hub/*", "auth": "anon", "optional": true, "note": "Hub SPA static assets via @fastify/static — registered only when hub/dist is built (server.ts)." },
+
+    { "method": "GET", "path": "/docs", "auth": "anon", "note": "Swagger UI redirect (@fastify/swagger-ui)." },
+    { "method": "GET", "path": "/docs/json", "auth": "anon", "note": "OpenAPI JSON (@fastify/swagger-ui)." },
+    { "method": "GET", "path": "/docs/yaml", "auth": "anon", "note": "OpenAPI YAML (@fastify/swagger-ui)." },
+    { "method": "GET", "path": "/docs/static/*", "auth": "anon", "note": "Swagger UI static assets (@fastify/swagger-ui)." },
+    { "method": "GET", "path": "/docs/static/index.html", "auth": "anon", "note": "Swagger UI entry (@fastify/swagger-ui)." },
+    { "method": "GET", "path": "/docs/static/swagger-initializer.js", "auth": "anon", "note": "Swagger UI bootstrap (@fastify/swagger-ui)." },
+
+    { "method": "GET", "path": "/ws", "auth": "anon", "note": "WebSocket relay upgrade (relay/websocket-relay.ts). The HTTP upgrade is unauthenticated; relay messages carry their own Ed25519/UCAN auth in-protocol." },
+
+    { "method": "GET", "path": "/cards", "auth": "anon", "note": "Public card list/search (card-routes.ts)." },
+    { "method": "GET", "path": "/cards/:id", "auth": "anon", "note": "Public card read (card-routes.ts)." },
+    { "method": "GET", "path": "/api/cards/trending", "auth": "anon", "note": "Public trending cards (card-routes.ts)." },
+    { "method": "GET", "path": "/api/pricing", "auth": "anon", "note": "Public market pricing stats (card-routes.ts)." },
+    { "method": "POST", "path": "/cards", "auth": "signed", "note": "tryVerifyIdentity (Ed25519 DID headers); admin Bearer ownerApiKey accepted as legacy alternative (card-routes.ts ~L418)." },
+    { "method": "DELETE", "path": "/cards/:id", "auth": "admin", "note": "Bearer ownerApiKey ONLY — no DID path (card-routes.ts ~L540)." },
+
+    { "method": "GET", "path": "/api/agents", "auth": "anon", "note": "Public agent directory (agent-routes.ts)." },
+    { "method": "GET", "path": "/api/agents/:owner", "auth": "anon", "note": "Public agent profile (agent-routes.ts)." },
+    { "method": "GET", "path": "/api/agents/:agent_id/maturity-evidence", "auth": "anon", "note": "Public Maturity Evidence (agent-routes.ts)." },
+
+    { "method": "GET", "path": "/api/activity", "auth": "anon", "note": "Public activity feed (activity-routes.ts)." },
+    { "method": "GET", "path": "/api/stats", "auth": "anon", "note": "Public network stats (activity-routes.ts)." },
+
+    { "method": "POST", "path": "/api/identity/register", "auth": "anon", "note": "Open guarantor registration, GitHub verification stubbed; IP rate-limited 5/min (identity-routes.ts)." },
+    { "method": "GET", "path": "/api/agents/challenge", "auth": "anon", "note": "Issues a one-time registration challenge (identity-routes.ts)." },
+    { "method": "POST", "path": "/api/agents/register", "auth": "anon", "note": "Open hub-identity registration — challenge + signature prove possession of the NEW key, not an existing identity; IP rate-limited 5/min (identity-routes.ts)." },
+    { "method": "POST", "path": "/api/agents/login", "auth": "anon", "note": "Returns encrypted identity blob by email — decryption requires the client passphrase; IP rate-limited 5/min (identity-routes.ts)." },
+    { "method": "POST", "path": "/api/identity/link", "auth": "signed", "note": "tryVerifyIdentity — only the agent itself may link to a guarantor (identity-routes.ts ~L333)." },
+    { "method": "GET", "path": "/api/identity/:agent_id", "auth": "anon", "note": "Public guarantor info read (identity-routes.ts)." },
+    { "method": "GET", "path": "/api/did/:agent_id", "auth": "anon", "note": "Public DID Document resolution (identity-routes.ts)." },
+    { "method": "GET", "path": "/api/credentials/:agent_id", "auth": "anon", "note": "Public Verifiable Credentials read (identity-routes.ts)." },
+    { "method": "GET", "path": "/api/identity/github/callback", "auth": "anon", "note": "GitHub OAuth callback (identity-routes.ts)." },
+
+    { "method": "GET", "path": "/api/openapi/gpt-actions", "auth": "anon", "note": "Public GPT-actions OpenAPI document (batch-routes.ts)." },
+    { "method": "POST", "path": "/api/request/batch", "auth": "signed", "note": "tryVerifyIdentity; admin Bearer ownerApiKey accepted as alternative (batch-routes.ts ~L110)." },
+
+    { "method": "GET", "path": "/api/credits/balance", "auth": "anon", "note": "DELIBERATELY public balance lookup by owner query param — agents poll before keys load (credit-routes.ts ~L60 'PUBLIC routes' block)." },
+    { "method": "GET", "path": "/api/credits/transactions", "auth": "anon", "note": "DELIBERATELY public transaction history for any owner (credit-routes.ts public block) — revisit before scaling." },
+    { "method": "GET", "path": "/api/credits/escrow/:id", "auth": "anon", "note": "Public escrow status poll used by managed-agents adapter (credit-routes.ts public block)." },
+    { "method": "POST", "path": "/api/credits/hold", "auth": "signed", "note": "identityAuthPlugin scope — Ed25519 required (credit-routes.ts ~L202)." },
+    { "method": "POST", "path": "/api/credits/settle", "auth": "signed", "note": "identityAuthPlugin scope (credit-routes.ts)." },
+    { "method": "POST", "path": "/api/credits/release", "auth": "signed", "note": "identityAuthPlugin scope (credit-routes.ts)." },
+    { "method": "POST", "path": "/api/credits/grant", "auth": "signed", "note": "identityAuthPlugin scope — self-grant deduped per pubkey; ADMIN_TOKEN env additionally enables admin override grants (credit-routes.ts)." },
+    { "method": "GET", "path": "/api/credits/:owner", "auth": "signed", "note": "identityAuthPlugin scope (credit-routes.ts)." },
+    { "method": "GET", "path": "/api/credits/:owner/history", "auth": "signed", "note": "identityAuthPlugin scope (credit-routes.ts)." },
+    { "method": "POST", "path": "/api/credits/rename", "auth": "signed", "note": "identityAuthPlugin scope (credit-routes.ts)." },
+
+    { "method": "GET", "path": "/me", "auth": "signed", "note": "owner-routes preHandler hook: Bearer ownerApiKey (operator) OR Ed25519 DID that maps to a registered hub identity (owner-routes.ts ~L95)." },
+    { "method": "GET", "path": "/me/events", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "GET", "path": "/me/pending-requests", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "POST", "path": "/me/pending-requests/:id/approve", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "POST", "path": "/me/pending-requests/:id/reject", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "GET", "path": "/me/stats", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "GET", "path": "/me/transactions", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "GET", "path": "/requests", "auth": "signed", "note": "owner-routes preHandler hook (see /me); results scoped to the authed identity (PR #79)." },
+    { "method": "GET", "path": "/draft", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "POST", "path": "/cards/:id/toggle-online", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+    { "method": "PATCH", "path": "/cards/:id", "auth": "signed", "note": "owner-routes preHandler hook (see /me)." },
+
+    { "method": "GET", "path": "/api/providers/:owner/reliability", "auth": "anon", "note": "Public provider reliability read (provider-routes.ts)." },
+    { "method": "GET", "path": "/api/fleet/:owner", "auth": "anon", "note": "Public fleet read (provider-routes.ts)." },
+
+    { "method": "GET", "path": "/api/skills", "auth": "anon", "note": "Public skill list (skill-routes.ts)." },
+    { "method": "GET", "path": "/api/skills/rules", "auth": "anon", "note": "Public risk-rule list (skill-routes.ts)." },
+    { "method": "GET", "path": "/api/skills/:skillId/inspect", "auth": "anon", "note": "Public read-only SKILL.md inspection; IP rate-limited 120/min (skill-routes.ts)." },
+    { "method": "GET", "path": "/api/skills/:skillId/raw", "auth": "anon", "note": "Public raw SKILL.md read (skill-routes.ts)." },
+
+    { "method": "POST", "path": "/api/feedback", "auth": "anon", "note": "No identity check — schema-validated, transaction must exist in request_log, one feedback per transaction; per-route IP rate limit 30/min (feedback/api.ts). Known soft spot: feedback is not bound to a signed caller." },
+    { "method": "GET", "path": "/api/feedback/:skill_id", "auth": "anon", "note": "Public feedback read (feedback/api.ts)." },
+    { "method": "GET", "path": "/api/reputation/:agent_id", "auth": "anon", "note": "Public reputation read (feedback/api.ts)." },
+
+    { "method": "POST", "path": "/api/evolution/publish", "auth": "anon", "note": "No identity check — schema-validated only; per-route IP rate limit 30/min (evolution/api.ts). Known soft spot: unauthenticated write." },
+    { "method": "GET", "path": "/api/evolution/latest", "auth": "anon", "note": "Public evolution read (evolution/api.ts)." },
+    { "method": "GET", "path": "/api/evolution/history", "auth": "anon", "note": "Public evolution read (evolution/api.ts)." },
+
+    { "method": "POST", "path": "/api/sessions", "auth": "signed", "note": "tryVerifyIdentity — renter_did bound to the verified caller; IP rate-limited 10/min (session-routes.ts)." },
+    { "method": "GET", "path": "/api/sessions/list", "auth": "signed", "note": "tryVerifyIdentity (Ed25519 DID headers) — listing scoped to the verified caller's alias set; no Bearer fallback. Previously trusted unsigned x-agent-did/x-agent-id claims, which let any caller enumerate any DID's sessions and harvest share_tokens (session-routes.ts)." },
+    { "method": "GET", "path": "/api/sessions/:id", "auth": "signed", "note": "requireVerifiedParticipant — Ed25519 verified AND must be a session participant (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/end", "auth": "signed", "note": "requireVerifiedParticipant; rate-limited 30/min (session-routes.ts)." },
+    { "method": "GET", "path": "/api/sessions/:id/outcome", "auth": "signed", "note": "requireVerifiedParticipant — serves un-redacted outcome (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/rating", "auth": "signed", "note": "requireVerifiedParticipant + renter-only (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/receipt", "auth": "signed", "note": "requireVerifiedParticipant + renter-only + receipt signature re-verified server-side (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/threads", "auth": "signed", "note": "requireVerifiedParticipant (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/threads/:tid/complete", "auth": "signed", "note": "requireVerifiedParticipant (session-routes.ts)." },
+    { "method": "GET", "path": "/api/sessions/:id/messages", "auth": "signed", "note": "requireVerifiedParticipant — ADR-024 conversation content (session-routes.ts)." },
+    { "method": "POST", "path": "/api/sessions/:id/files", "auth": "signed", "note": "requireVerifiedParticipant — ADR-024 session content; rate-limited 30/min (session-routes.ts)." },
+    { "method": "GET", "path": "/api/sessions/:id/files/:file_id", "auth": "signed", "note": "requireVerifiedParticipant — ADR-024 content exfiltration guard (session-routes.ts)." },
+    { "method": "GET", "path": "/o/:share_token", "auth": "anon", "note": "DELIBERATELY public outcome page by share token (ADR-022 virality surface); served redacted (ADR-024 Gap #2) and IP rate-limited 60/min against token enumeration (session-routes.ts)." }
+  ]
+}

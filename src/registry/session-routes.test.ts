@@ -1231,10 +1231,12 @@ describe('session-routes — paginated messages', () => {
 describe('session-routes — list sessions (E3)', () => {
   let db: Database.Database;
   let server: FastifyInstance;
+  let me: SignedAgent;
 
   beforeEach(async () => {
     db = openDatabase(':memory:');
     server = await buildServer(db);
+    me = makeAgent(db, 'list-caller');
   });
 
   afterEach(async () => {
@@ -1273,30 +1275,63 @@ describe('session-routes — list sessions (E3)', () => {
     );
   }
 
-  it('returns 401 when no caller identity header is supplied', async () => {
+  /**
+   * Injects a signed GET against `path`. The signed payload binds the EXACT
+   * request URL (query string included), so the same `path` string is used
+   * for both signing and injection.
+   */
+  async function listAs(
+    agent: SignedAgent,
+    path = '/api/sessions/list',
+  ): Promise<ReturnType<FastifyInstance['inject']>> {
+    return server.inject({
+      method: 'GET',
+      url: path,
+      headers: authHeaders(agent, 'GET', path, null),
+    });
+  }
+
+  it('returns 401 when no identity headers are supplied', async () => {
     const res = await server.inject({ method: 'GET', url: '/api/sessions/list' });
     expect(res.statusCode).toBe(401);
   });
 
-  it('returns only sessions where caller is a participant (privacy contract)', async () => {
+  it('returns 401 for unsigned identity claims — sessions are not enumerable by DID', async () => {
     insertSession({
-      id: 's-1', renter_did: 'did:key:renter-A', owner_did: 'did:key:owner-A',
+      id: 's-victim', renter_did: me.agentId, owner_did: 'did:key:owner',
+      created_at: '2026-05-01T10:00:00.000Z',
+    });
+
+    // An attacker claiming the victim's identity WITHOUT an Ed25519 signature
+    // must get 401 — the unsigned-claim path previously returned the victim's
+    // session metadata (including share_tokens).
+    const unsignedClaims: Array<Record<string, string>> = [
+      { 'x-agent-did': me.agentId },
+      { 'x-agent-id': me.agentId },
+      { authorization: `Bearer ${me.agentId}` },
+    ];
+    for (const headers of unsignedClaims) {
+      const res = await server.inject({ method: 'GET', url: '/api/sessions/list', headers });
+      expect(res.statusCode, `claim ${JSON.stringify(headers)} must be rejected`).toBe(401);
+    }
+  });
+
+  it('returns only sessions where the verified caller is a participant (privacy contract)', async () => {
+    const stranger = makeAgent(db, 'list-stranger');
+    insertSession({
+      id: 's-1', renter_did: me.agentId, owner_did: 'did:key:owner-A',
       created_at: '2026-05-01T10:00:00.000Z',
     });
     insertSession({
-      id: 's-2', renter_did: 'did:key:renter-A', owner_did: 'did:key:owner-B',
+      id: 's-2', renter_did: me.agentId, owner_did: 'did:key:owner-B',
       created_at: '2026-05-02T10:00:00.000Z',
     });
     insertSession({
-      id: 's-3', renter_did: 'did:key:renter-B', owner_did: 'did:key:owner-B',
+      id: 's-3', renter_did: stranger.agentId, owner_did: 'did:key:owner-B',
       created_at: '2026-05-03T10:00:00.000Z',
     });
 
-    const res = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list',
-      headers: { 'x-agent-did': 'did:key:renter-A' },
-    });
+    const res = await listAs(me);
     expect(res.statusCode).toBe(200);
     const body = res.json() as { sessions: Array<{ id: string }>; next_cursor: string | null };
     const ids = body.sessions.map(s => s.id);
@@ -1305,29 +1340,22 @@ describe('session-routes — list sessions (E3)', () => {
   });
 
   it('filters by role=renter vs role=owner', async () => {
+    const bob = makeAgent(db, 'list-bob');
     insertSession({
-      id: 's-r', renter_did: 'did:key:alice', owner_did: 'did:key:bob',
+      id: 's-r', renter_did: me.agentId, owner_did: bob.agentId,
       created_at: '2026-05-01T10:00:00.000Z',
     });
     insertSession({
-      id: 's-o', renter_did: 'did:key:bob', owner_did: 'did:key:alice',
+      id: 's-o', renter_did: bob.agentId, owner_did: me.agentId,
       created_at: '2026-05-02T10:00:00.000Z',
     });
 
-    const asRenter = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list?role=renter',
-      headers: { 'x-agent-did': 'did:key:alice' },
-    });
+    const asRenter = await listAs(me, '/api/sessions/list?role=renter');
     expect(asRenter.statusCode).toBe(200);
     const renterBody = asRenter.json() as { sessions: Array<{ id: string }> };
     expect(renterBody.sessions.map(s => s.id)).toEqual(['s-r']);
 
-    const asOwner = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list?role=owner',
-      headers: { 'x-agent-did': 'did:key:alice' },
-    });
+    const asOwner = await listAs(me, '/api/sessions/list?role=owner');
     expect(asOwner.statusCode).toBe(200);
     const ownerBody = asOwner.json() as { sessions: Array<{ id: string }> };
     expect(ownerBody.sessions.map(s => s.id)).toEqual(['s-o']);
@@ -1335,33 +1363,25 @@ describe('session-routes — list sessions (E3)', () => {
 
   it('filters by status=active vs status=ended', async () => {
     insertSession({
-      id: 's-active', renter_did: 'did:key:me', owner_did: 'did:key:o',
+      id: 's-active', renter_did: me.agentId, owner_did: 'did:key:o',
       status: 'active', created_at: '2026-05-01T10:00:00.000Z',
     });
     insertSession({
-      id: 's-paused', renter_did: 'did:key:me', owner_did: 'did:key:o',
+      id: 's-paused', renter_did: me.agentId, owner_did: 'did:key:o',
       status: 'paused', created_at: '2026-05-02T10:00:00.000Z',
     });
     insertSession({
-      id: 's-closed', renter_did: 'did:key:me', owner_did: 'did:key:o',
+      id: 's-closed', renter_did: me.agentId, owner_did: 'did:key:o',
       status: 'closed', created_at: '2026-05-03T10:00:00.000Z',
       ended_at: '2026-05-03T11:00:00.000Z',
       outcome_json: JSON.stringify({ summary: { tasks_done: 1 } }),
     });
 
-    const active = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list?status=active',
-      headers: { 'x-agent-did': 'did:key:me' },
-    });
+    const active = await listAs(me, '/api/sessions/list?status=active');
     const activeBody = active.json() as { sessions: Array<{ id: string; has_outcome: boolean }> };
     expect(activeBody.sessions.map(s => s.id).sort()).toEqual(['s-active', 's-paused']);
 
-    const ended = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list?status=ended',
-      headers: { 'x-agent-did': 'did:key:me' },
-    });
+    const ended = await listAs(me, '/api/sessions/list?status=ended');
     const endedBody = ended.json() as { sessions: Array<{ id: string; has_outcome: boolean; share_token: string | null }> };
     expect(endedBody.sessions.map(s => s.id)).toEqual(['s-closed']);
     expect(endedBody.sessions[0].has_outcome).toBe(true);
@@ -1372,52 +1392,37 @@ describe('session-routes — list sessions (E3)', () => {
     for (let i = 0; i < 5; i += 1) {
       insertSession({
         id: `s-${i}`,
-        renter_did: 'did:key:p',
+        renter_did: me.agentId,
         owner_did: 'did:key:o',
         created_at: `2026-05-0${i + 1}T10:00:00.000Z`,
       });
     }
 
-    const page1 = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list?limit=2',
-      headers: { 'x-agent-did': 'did:key:p' },
-    });
+    const page1 = await listAs(me, '/api/sessions/list?limit=2');
     expect(page1.statusCode).toBe(200);
     const body1 = page1.json() as { sessions: Array<{ id: string }>; next_cursor: string | null };
     expect(body1.sessions.map(s => s.id)).toEqual(['s-4', 's-3']);
     expect(body1.next_cursor).toBeTruthy();
 
-    const page2 = await server.inject({
-      method: 'GET',
-      url: `/api/sessions/list?limit=2&cursor=${encodeURIComponent(body1.next_cursor!)}`,
-      headers: { 'x-agent-did': 'did:key:p' },
-    });
+    const page2 = await listAs(me, `/api/sessions/list?limit=2&cursor=${encodeURIComponent(body1.next_cursor!)}`);
     const body2 = page2.json() as { sessions: Array<{ id: string }>; next_cursor: string | null };
     expect(body2.sessions.map(s => s.id)).toEqual(['s-2', 's-1']);
     expect(body2.next_cursor).toBeTruthy();
 
-    const page3 = await server.inject({
-      method: 'GET',
-      url: `/api/sessions/list?limit=2&cursor=${encodeURIComponent(body2.next_cursor!)}`,
-      headers: { 'x-agent-did': 'did:key:p' },
-    });
+    const page3 = await listAs(me, `/api/sessions/list?limit=2&cursor=${encodeURIComponent(body2.next_cursor!)}`);
     const body3 = page3.json() as { sessions: Array<{ id: string }>; next_cursor: string | null };
     expect(body3.sessions.map(s => s.id)).toEqual(['s-0']);
     expect(body3.next_cursor).toBeNull();
   });
 
   it('returns empty list + null cursor when caller has no sessions', async () => {
+    const nobody = makeAgent(db, 'list-nobody');
     insertSession({
-      id: 's-other', renter_did: 'did:key:other', owner_did: 'did:key:o',
+      id: 's-other', renter_did: me.agentId, owner_did: 'did:key:o',
       created_at: '2026-05-01T10:00:00.000Z',
     });
 
-    const res = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list',
-      headers: { 'x-agent-did': 'did:key:nobody' },
-    });
+    const res = await listAs(nobody);
     expect(res.statusCode).toBe(200);
     const body = res.json() as { sessions: unknown[]; next_cursor: string | null };
     expect(body.sessions).toEqual([]);
@@ -1426,11 +1431,11 @@ describe('session-routes — list sessions (E3)', () => {
 
   it('includes a summary line for ended sessions, null for active ones', async () => {
     insertSession({
-      id: 's-active', renter_did: 'did:key:me', owner_did: 'did:key:o',
+      id: 's-active', renter_did: me.agentId, owner_did: 'did:key:o',
       status: 'active', created_at: '2026-05-01T10:00:00.000Z',
     });
     insertSession({
-      id: 's-done', renter_did: 'did:key:me', owner_did: 'did:key:o',
+      id: 's-done', renter_did: me.agentId, owner_did: 'did:key:o',
       status: 'closed', created_at: '2026-05-02T10:00:00.000Z',
       ended_at: '2026-05-02T10:30:00.000Z',
       outcome_json: '{}',
@@ -1440,11 +1445,7 @@ describe('session-routes — list sessions (E3)', () => {
       VALUES ('t-1', 's-done', 'task', '', 'completed', '2026-05-02T10:05:00.000Z', '2026-05-02T10:25:00.000Z')
     `).run();
 
-    const res = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list',
-      headers: { 'x-agent-did': 'did:key:me' },
-    });
+    const res = await listAs(me);
     const body = res.json() as { sessions: Array<{ id: string; summary: string | null; has_outcome: boolean }> };
     const done = body.sessions.find(s => s.id === 's-done');
     const active = body.sessions.find(s => s.id === 's-active');
@@ -1454,20 +1455,29 @@ describe('session-routes — list sessions (E3)', () => {
     expect(active?.summary).toBeNull();
   });
 
-  it('also accepts x-agent-id header (Hub authedFetch flow)', async () => {
+  it('matches Hub `agent-<hex>` rows and legacy-owner rows via the verified alias set', async () => {
+    // §2.4 mapping wrinkle: old rows may store the Hub `agent-<hex>` form as
+    // renter_did, and the capability-card owner string (legacy_owner) as
+    // owner_did. The verified bare agentId must still match both.
+    const gallery = makeAgent(db, 'gallery-owner', { legacyOwner: 'gallery-owner' });
     insertSession({
-      id: 's-hub', renter_did: 'agent-1234', owner_did: 'did:key:o',
+      id: 's-hub-form', renter_did: `agent-${me.agentId}`, owner_did: 'did:key:o',
       created_at: '2026-05-01T10:00:00.000Z',
     });
-
-    const res = await server.inject({
-      method: 'GET',
-      url: '/api/sessions/list',
-      headers: { 'x-agent-id': 'agent-1234' },
+    insertSession({
+      id: 's-legacy-owner', renter_did: 'did:key:r', owner_did: 'gallery-owner',
+      created_at: '2026-05-02T10:00:00.000Z',
     });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as { sessions: Array<{ id: string }> };
-    expect(body.sessions.map(s => s.id)).toEqual(['s-hub']);
+
+    const hubRes = await listAs(me);
+    expect(hubRes.statusCode).toBe(200);
+    const hubBody = hubRes.json() as { sessions: Array<{ id: string }> };
+    expect(hubBody.sessions.map(s => s.id)).toEqual(['s-hub-form']);
+
+    const ownerRes = await listAs(gallery, '/api/sessions/list?role=owner');
+    expect(ownerRes.statusCode).toBe(200);
+    const ownerBody = ownerRes.json() as { sessions: Array<{ id: string }> };
+    expect(ownerBody.sessions.map(s => s.id)).toEqual(['s-legacy-owner']);
   });
 });
 
