@@ -41,11 +41,22 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
 
+      - name: Typecheck scripts
+        # scripts/ sits outside tsconfig.json's include, so it gets its own
+        # project file — keeps scripts/e2e-smoke.ts under strict typechecking.
+        run: npx tsc -p tsconfig.scripts.json
+
       - name: Lint
         run: pnpm run lint
 
       - name: Test (backend)
         run: pnpm run test:run
+
+      - name: Smoke (live-server money loop)
+        # Boots a real registry+credit server on fresh temp DBs and drives the
+        # full rental money loop over HTTP — see scripts/e2e-smoke.ts and
+        # docs/verification/e2e-smoke-2026-06-07.md for the methodology.
+        run: pnpm smoke
 
       - name: Test (hub)
         run: cd hub && pnpm run test
