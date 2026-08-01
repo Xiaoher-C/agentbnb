@@ -15,11 +15,17 @@ import { HubAgentExecutor } from './executor.js';
 import { CreateAgentRequestSchema } from './types.js';
 import type { SkillRoute } from './types.js';
 import type { JobStatus } from './job-queue.js';
+import type { RelayDispatchChannel } from './relay-bridge.js';
 
 /** Options for hubAgentRoutesPlugin. */
 export interface HubAgentRoutesOptions {
   registryDb: Database.Database;
   creditDb: Database.Database;
+  /**
+   * Optional live relay channel (RelayState accessors). When provided,
+   * relay-mode skill execution dispatches immediately to connected agents.
+   */
+  relayChannel?: RelayDispatchChannel;
 }
 
 /**
@@ -129,7 +135,7 @@ export async function hubAgentRoutesPlugin(
   fastify: FastifyInstance,
   options: HubAgentRoutesOptions,
 ): Promise<void> {
-  const { registryDb, creditDb } = options;
+  const { registryDb, creditDb, relayChannel } = options;
 
   // Initialize hub_agents table and job queue table
   initHubAgentTable(registryDb);
@@ -397,7 +403,7 @@ export async function hubAgentRoutesPlugin(
       requester_owner?: string;
     };
 
-    const executor = new HubAgentExecutor(registryDb, creditDb);
+    const executor = new HubAgentExecutor(registryDb, creditDb, relayChannel);
     const result = await executor.execute(
       id,
       body.skill_id,

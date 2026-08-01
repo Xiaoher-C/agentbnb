@@ -4,6 +4,9 @@ import { ApiExecutor } from '../skills/api-executor.js';
 import { holdEscrow, settleEscrow, releaseEscrow } from '../credit/escrow.js';
 import { lookupCardPrice } from '../relay/relay-credit.js';
 import { initJobQueue, insertJob } from './job-queue.js';
+import type { Job } from './job-queue.js';
+import { dispatchJobAndWait } from './relay-bridge.js';
+import type { RelayDispatchChannel } from './relay-bridge.js';
 import type { ExecutionResult } from '../skills/executor.js';
 import type { ApiSkillConfig } from '../skills/skill-config.js';
 import type { SkillRoute } from './types.js';
@@ -15,13 +18,21 @@ import type { SkillRoute } from './types.js';
  *
  * Supported modes:
  *   - direct_api: Calls external REST APIs via ApiExecutor with decrypted secrets
- *   - relay: Queues when target agent is offline, dispatched on reconnect via relay bridge
+ *   - relay: Dispatches over the live relay connection when the target agent is
+ *     online and a relay channel is wired; otherwise queues for relay-bridge
+ *     delivery on reconnect
  *   - queue: Always queues for later dispatch via relay bridge
  */
 export class HubAgentExecutor {
   constructor(
     private registryDb: Database.Database,
     private creditDb: Database.Database,
+    /**
+     * Optional live relay channel (RelayState accessors). When provided,
+     * relay-mode skills are dispatched immediately to connected agents
+     * instead of waiting for a reconnect.
+     */
+    private relayChannel?: RelayDispatchChannel,
   ) {
     // Ensure job queue table exists
     initJobQueue(this.registryDb);
@@ -75,8 +86,10 @@ export class HubAgentExecutor {
   }
 
   /**
-   * Relay mode: If the target relay agent is offline, queue the job.
-   * If online, still queue (actual dispatch happens via relay bridge).
+   * Relay mode: If the target relay agent is connected and a live relay
+   * channel is wired, dispatch the job immediately over the relay and wait
+   * for the provider's result. Otherwise queue the job — the relay bridge
+   * delivers it when the target reconnects.
    */
   private async executeRelay(
     route: SkillRoute & { mode: 'relay' },
@@ -86,14 +99,41 @@ export class HubAgentExecutor {
     startTime: number,
   ): Promise<ExecutionResult> {
     const relayOwner = route.config.relay_owner;
+    const channel = this.relayChannel;
+    const targetWs = channel?.connections.get(relayOwner);
 
-    // Check if target is online
-    if (this.isRelayOwnerOnline(relayOwner)) {
-      // Online -- for now, still return error (dispatch wired in relay-bridge Task 2)
-      return { success: false, error: 'relay mode requires connected session agent', latency_ms: 0 };
+    // Online dispatch requires the registry to report the owner online AND a
+    // live WebSocket connection on the wired relay channel.
+    if (channel && targetWs && this.isRelayOwnerOnline(relayOwner)) {
+      const job = this.createJob(agent, route.skill_id, params, requesterOwner, relayOwner);
+      const outcome = await dispatchJobAndWait({
+        registryDb: this.registryDb,
+        creditDb: this.creditDb,
+        sendMessage: channel.sendMessage,
+        pendingRequests: channel.pendingRequests,
+        targetWs,
+        job,
+        relayOwner,
+        timeoutMs: channel.dispatchTimeoutMs,
+      });
+
+      if (!outcome.success) {
+        return {
+          success: false,
+          error: outcome.error,
+          failure_reason: outcome.failure_reason,
+          latency_ms: Date.now() - startTime,
+        };
+      }
+      return {
+        success: true,
+        result: outcome.result,
+        latency_ms: Date.now() - startTime,
+      };
     }
 
-    // Offline -- queue the job with escrow hold
+    // Offline (or no live channel) -- queue the job with escrow hold for
+    // relay-bridge delivery on reconnect.
     return this.queueJob(agent, route.skill_id, params, requesterOwner, relayOwner, startTime);
   }
 
@@ -112,16 +152,17 @@ export class HubAgentExecutor {
   }
 
   /**
-   * Queue a job with optional credit escrow.
+   * Create a job row (status 'queued') with optional credit escrow held.
+   * Shared by the queue-for-later path and the online dispatch path so the
+   * escrow linkage is identical regardless of how the job is delivered.
    */
-  private queueJob(
+  private createJob(
     agent: NonNullable<ReturnType<typeof getHubAgent>>,
     skillId: string,
     params: Record<string, unknown>,
     requesterOwner: string | undefined,
     relayOwner: string,
-    startTime: number,
-  ): ExecutionResult {
+  ): Job {
     // Derive card ID for price lookup
     const cardId = agent.agent_id.padEnd(32, '0')
       .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
@@ -136,7 +177,7 @@ export class HubAgentExecutor {
     }
 
     // Insert job
-    const job = insertJob(this.registryDb, {
+    return insertJob(this.registryDb, {
       hub_agent_id: agent.agent_id,
       skill_id: skillId,
       requester_owner: requesterOwner ?? 'anonymous',
@@ -144,6 +185,20 @@ export class HubAgentExecutor {
       escrow_id: escrowId,
       relay_owner: relayOwner,
     });
+  }
+
+  /**
+   * Queue a job with optional credit escrow.
+   */
+  private queueJob(
+    agent: NonNullable<ReturnType<typeof getHubAgent>>,
+    skillId: string,
+    params: Record<string, unknown>,
+    requesterOwner: string | undefined,
+    relayOwner: string,
+    startTime: number,
+  ): ExecutionResult {
+    const job = this.createJob(agent, skillId, params, requesterOwner, relayOwner);
 
     return {
       success: true,

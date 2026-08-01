@@ -269,6 +269,15 @@ export interface RateLimitEntry {
   resetTime: number;
 }
 
+/**
+ * Terminal outcome of a job-dispatched relay request.
+ * Exactly one of `result` (success) or `error` (failure) is set.
+ */
+export interface JobRelayOutcome {
+  result?: unknown;
+  error?: { code: number; message: string };
+}
+
 /** Pending relay request tracking */
 export interface PendingRelayRequest {
   /** Connection key used to route the response back (may be a synthetic ID) */
@@ -294,6 +303,13 @@ export interface PendingRelayRequest {
   targetOwner?: string;
   /** Job ID if this request was dispatched from the job queue (relay bridge) */
   jobId?: string;
+  /**
+   * Optional callback invoked by the relay when a job-dispatched request
+   * settles (provider response or provider disconnect). Used by the hub-agent
+   * executor to propagate the result back to an in-process awaiting caller.
+   * Invoked AFTER the job row and escrow have been settled.
+   */
+  onJobSettled?: (outcome: JobRelayOutcome) => void;
 }
 
 /** Capacity data reported by agent heartbeats */

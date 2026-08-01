@@ -31,6 +31,17 @@ export class RelayDispatchError extends AgentBnBError {
 export function classifyRelayError(err: unknown): RelayErrorKind {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
 
+  // Provider-side mid-job disconnects MUST be classified before the generic
+  // substring heuristics below: 'disconnected' contains 'connect', which
+  // would map the relay's 'Provider disconnected' error to CONNECT_FAILED →
+  // FailureReason 'overload' (excluded from reputation), letting a provider
+  // escape reputation consequences by deliberately dropping mid-job. A
+  // provider that vanishes after accepting work owns that failure, so it is
+  // PROVIDER_TIMEOUT → 'timeout' (reputation-counted, non-retryable).
+  if (msg.includes('provider disconnected')) {
+    return 'PROVIDER_TIMEOUT';
+  }
+
   if (msg.includes('econnrefused') || msg.includes('enotfound') || msg.includes('connect')) {
     return 'CONNECT_FAILED';
   }
